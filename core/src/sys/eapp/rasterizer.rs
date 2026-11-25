@@ -603,6 +603,34 @@ fn one_to_one_mapping(verts: &[(f32, f32, f32, f32); 3]) -> bool {
         && (uv_h / position_h - 1.0).abs() < 0.02
 }
 
+/// How a drawn pixel combines with the framebuffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    /// `GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA`, used by almost every draw.
+    SrcOver,
+    /// `GL_SRC_ALPHA, GL_ONE`: light is added, so black adds nothing. Glow
+    /// and sparkle sprites are drawn on black for this mode.
+    Additive,
+}
+
+#[inline(always)]
+fn blend_additive(dst: Rgba8, src: Rgba8) -> Rgba8 {
+    if src.a == 0 {
+        return dst;
+    }
+    let sa = src.a as u32;
+    let add = |src_c: u8, dst_c: u8| -> u8 { (dst_c as u32 + (src_c as u32 * sa + 127) / 255).min(255) as u8 };
+    Rgba8::rgba(add(src.r, dst.r), add(src.g, dst.g), add(src.b, dst.b), dst.a.max(src.a))
+}
+
+#[inline(always)]
+fn blend_pixel(blend: Blend, dst: Rgba8, src: Rgba8) -> Rgba8 {
+    match blend {
+        Blend::SrcOver => blend_src_over(dst, src),
+        Blend::Additive => blend_additive(dst, src),
+    }
+}
+
 #[inline(always)]
 pub fn blend_src_over(dst: Rgba8, src: Rgba8) -> Rgba8 {
     if src.a == 0 {
@@ -935,6 +963,20 @@ pub fn rasterize_triangle_tinted_with_vertex_colors(
     tint: Rgba8,
     vertex_colors: Option<&[[f32; 4]; 3]>,
 ) -> u64 {
+    rasterize_triangle_blended(fb, fb_width, fb_height, tex, verts, tint, vertex_colors, Blend::SrcOver)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_triangle_blended(
+    fb: &mut [Rgba8],
+    fb_width: usize,
+    fb_height: usize,
+    tex: &Texture,
+    verts: &[(f32, f32, f32, f32); 3],
+    tint: Rgba8,
+    vertex_colors: Option<&[[f32; 4]; 3]>,
+    blend: Blend,
+) -> u64 {
     let mut v = *verts;
     let mut colors = vertex_colors.copied();
     if edge(v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1) < 0.0 {
@@ -968,7 +1010,8 @@ pub fn rasterize_triangle_tinted_with_vertex_colors(
     let tl20 = is_top_left(v[2].0, v[2].1, v[0].0, v[0].1);
 
     let is_one_to_one = one_to_one_mapping(&v);
-    if let Some(coverage) = rasterize_triangle_spans(
+    // The span copies only write source-over pixels.
+    if let Some(coverage) = (blend == Blend::SrcOver).then(|| rasterize_triangle_spans(
         fb,
         fb_width,
         tex,
@@ -977,7 +1020,7 @@ pub fn rasterize_triangle_tinted_with_vertex_colors(
         tint,
         is_one_to_one,
         (min_x, max_x, min_y, max_y),
-    ) {
+    )).flatten() {
         return coverage;
     }
     let inv_area = 1.0 / area;
@@ -1058,7 +1101,7 @@ pub fn rasterize_triangle_tinted_with_vertex_colors(
                 None => modulate(sample, tint),
             };
             if src.a > 0 {
-                *dst = blend_src_over(*dst, src);
+                *dst = blend_pixel(blend, *dst, src);
             }
         }
     }
@@ -1140,6 +1183,21 @@ pub fn rasterize_quad_tinted_with_vertex_colors(
     tint: Rgba8,
     vertex_colors: Option<&[[f32; 4]; 4]>,
 ) -> u64 {
+    rasterize_quad_blended(fb, fb_width, fb_height, tex, positions, uvs, tint, vertex_colors, Blend::SrcOver)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_quad_blended(
+    fb: &mut [Rgba8],
+    fb_width: usize,
+    fb_height: usize,
+    tex: &Texture,
+    positions: &[(f32, f32); 4],
+    uvs: &[(f32, f32); 4],
+    tint: Rgba8,
+    vertex_colors: Option<&[[f32; 4]; 4]>,
+    blend: Blend,
+) -> u64 {
     let tri0 = [
         (positions[0].0, positions[0].1, uvs[0].0, uvs[0].1),
         (positions[1].0, positions[1].1, uvs[1].0, uvs[1].1),
@@ -1152,7 +1210,7 @@ pub fn rasterize_quad_tinted_with_vertex_colors(
     ];
     let tri0_colors = vertex_colors.map(|colors| [colors[0], colors[1], colors[2]]);
     let tri1_colors = vertex_colors.map(|colors| [colors[0], colors[2], colors[3]]);
-    let coverage0 = rasterize_triangle_tinted_with_vertex_colors(
+    let coverage0 = rasterize_triangle_blended(
         fb,
         fb_width,
         fb_height,
@@ -1160,8 +1218,9 @@ pub fn rasterize_quad_tinted_with_vertex_colors(
         &tri0,
         tint,
         tri0_colors.as_ref(),
+        blend,
     );
-    let coverage1 = rasterize_triangle_tinted_with_vertex_colors(
+    let coverage1 = rasterize_triangle_blended(
         fb,
         fb_width,
         fb_height,
@@ -1169,6 +1228,7 @@ pub fn rasterize_quad_tinted_with_vertex_colors(
         &tri1,
         tint,
         tri1_colors.as_ref(),
+        blend,
     );
     coverage0 + coverage1
 }
@@ -1788,6 +1848,21 @@ mod tests {
         assert_eq!(
             sample_bilinear_premultiplied(&tex, 0.75, 0.5),
             Rgba8::rgba(191, 0, 64, 255)
+        );
+    }
+
+    #[test]
+    fn additive_blend_adds_light_and_black_adds_nothing() {
+        let dst = Rgba8::rgba(100, 100, 100, 255);
+        assert_eq!(blend_pixel(Blend::Additive, dst, Rgba8::rgba(0, 0, 0, 255)), dst);
+        assert_eq!(
+            blend_pixel(Blend::Additive, dst, Rgba8::rgba(200, 50, 0, 255)),
+            Rgba8::rgba(255, 150, 100, 255)
+        );
+        // Source alpha scales the added light.
+        assert_eq!(
+            blend_pixel(Blend::Additive, dst, Rgba8::rgba(255, 255, 255, 128)),
+            Rgba8::rgba(228, 228, 228, 255)
         );
     }
 

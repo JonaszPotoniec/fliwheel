@@ -20,8 +20,8 @@ use std::sync::Arc;
 use super::gl_decode::{format_from_gl, pix_payload_size};
 use super::rasterizer::{
     decode_manifest_texture, framebuffer_hash, framebuffer_to_ppm, manifest_texture_paths,
-    rasterize_quad_tinted, rasterize_quad_tinted_with_vertex_colors, rasterize_solid_quad,
-    rasterize_triangle_tinted, rasterize_triangle_tinted_with_vertex_colors, Rgba8, Texture,
+    rasterize_quad_blended, rasterize_quad_tinted, rasterize_quad_tinted_with_vertex_colors, rasterize_solid_quad,
+    rasterize_triangle_tinted, rasterize_triangle_tinted_with_vertex_colors, Blend, Rgba8, Texture,
     TextureFormat,
 };
 
@@ -1334,6 +1334,15 @@ impl LiveGlState {
         self.game_id == "66666" && tex_name == 0x8
     }
 
+    /// Zuma switches its render state with ordinal 159 (r0 = new state,
+    /// r1 = previous): 0xf for the board, 0x10 for sprites and 0x11 for the
+    /// glow sprites (the sparkles when the frog dies or a level ends), each
+    /// drawn twice on a black background that adds no light. Without the
+    /// additive mode those sparkles were black squares.
+    fn uses_additive_blend(&self, handle: u32) -> bool {
+        self.game_id == "44444" && handle == 0x11
+    }
+
     /// PopCap's board/background material submits a 320x240 UV span, but
     /// Zuma's board texture is 322x222. The guest relies on the GL sampler's
     /// edge behavior for the extra V range, so requiring the upload to fully
@@ -1587,7 +1596,19 @@ impl LiveGlState {
             tint
         };
 
-        record.coverage = if let Some(vertex_colors) = vertex_colors.as_ref() {
+        record.coverage = if self.uses_additive_blend(handle) {
+            rasterize_quad_blended(
+                &mut self.framebuffer,
+                FB_WIDTH,
+                FB_HEIGHT,
+                &texture,
+                &pixel_positions,
+                &uvs,
+                effective_tint,
+                vertex_colors.as_ref(),
+                Blend::Additive,
+            )
+        } else if let Some(vertex_colors) = vertex_colors.as_ref() {
             rasterize_quad_tinted_with_vertex_colors(
                 &mut self.framebuffer,
                 FB_WIDTH,
