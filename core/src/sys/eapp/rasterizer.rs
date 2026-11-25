@@ -489,6 +489,24 @@ fn decode_texture_pixels_impl(
     }
 }
 
+/// A one-to-one texture coordinate within float noise of a texel boundary
+/// snaps to that boundary, so the texel picked there is the one exact
+/// arithmetic would pick (`floor` of the whole number), not whichever side
+/// the interpolation noise lands on. Without it a large quad and the small
+/// quads that later repaint part of it (Tetris restores board cells from
+/// its matrix texture) could take neighbouring texels for the same pixel.
+#[inline(always)]
+fn snap_texel_boundary(x: f32) -> f32 {
+    let whole = if x >= 0.0 { (x + 0.5) as i32 as f32 } else { -((0.5 - x) as i32 as f32) };
+    if (x - whole).abs() < TEXEL_BOUNDARY_MARGIN as f32 { whole } else { x }
+}
+
+/// Nearest sample for a one-to-one mapping, with boundary snapping.
+#[inline(always)]
+pub(crate) fn sample_one_to_one(texture: &Texture, u: f32, v: f32) -> Rgba8 {
+    sample_nearest(texture, snap_texel_boundary(u), snap_texel_boundary(v))
+}
+
 #[inline(always)]
 pub fn sample_nearest(texture: &Texture, u: f32, v: f32) -> Rgba8 {
     let x = if u <= 0.0 { 0 } else { (u as usize).min(texture.width.saturating_sub(1)) };
@@ -1006,7 +1024,7 @@ pub fn rasterize_triangle_tinted_with_vertex_colors(
             let u = v[0].2 * w0 + v[1].2 * w1 + v[2].2 * w2;
             let vv = v[0].3 * w0 + v[1].3 * w1 + v[2].3 * w2;
             let sample = if is_one_to_one {
-                sample_nearest(tex, u, vv)
+                sample_one_to_one(tex, u, vv)
             } else {
                 sample_bilinear_premultiplied(tex, u, vv)
             };
@@ -1369,7 +1387,7 @@ mod reference {
                 let u = v[0].2 * w0 + v[1].2 * w1 + v[2].2 * w2;
                 let vv = v[0].3 * w0 + v[1].3 * w1 + v[2].3 * w2;
                 let sample = if is_one_to_one {
-                    sample_nearest(tex, u, vv)
+                    super::sample_one_to_one(tex, u, vv)
                 } else {
                     sample_bilinear_premultiplied(tex, u, vv)
                 };
@@ -1771,6 +1789,23 @@ mod tests {
             sample_bilinear_premultiplied(&tex, 0.75, 0.5),
             Rgba8::rgba(191, 0, 64, 255)
         );
+    }
+
+    #[test]
+    fn one_to_one_boundary_noise_picks_the_exact_texel() {
+        let tex = Texture::from_bytes(
+            &[255, 0, 0, 255, 0, 0, 255, 255],
+            2,
+            1,
+            TextureFormat::Rgba8888,
+            Rgba8::rgba(255, 255, 255, 255),
+        );
+        let blue = Rgba8::rgba(0, 0, 255, 255);
+        // u = 1.0 is texel 1 with exact arithmetic, whichever side the
+        // interpolation noise lands on; a coordinate inside a texel keeps it.
+        assert_eq!(sample_one_to_one(&tex, 0.999_99, 0.5), blue);
+        assert_eq!(sample_one_to_one(&tex, 1.000_01, 0.5), blue);
+        assert_eq!(sample_one_to_one(&tex, 0.9, 0.5), Rgba8::rgba(255, 0, 0, 255));
     }
 
     #[test]
