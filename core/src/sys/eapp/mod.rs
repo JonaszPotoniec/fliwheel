@@ -5668,7 +5668,12 @@ impl Eapp {
                 .fold((f32::INFINITY, f32::INFINITY), |acc, (x, y)| {
                     (acc.0.min(*x), acc.1.min(*y))
                 });
-            let expected_origin = (102.0, 7.0);
+            // The guest's own board origin is (102,6): its incremental frames
+            // restore cells from `matrix_565` with UVs that assume that row.
+            // Anchoring the full matrix one row lower made every restored
+            // cell sample the board one pixel off, so a moving piece left a
+            // trail of shifted grid lines and piece edges.
+            let expected_origin = (102.0, 6.0);
             let correction = (
                 expected_origin.0 - current_origin.0,
                 expected_origin.1 - current_origin.1,
@@ -5702,7 +5707,13 @@ impl Eapp {
         } else {
             None
         };
-        let tint = if generated.is_some() {
+        // An enabled colour array is the primary colour (GL_MODULATE), so
+        // the font colour heuristic only applies to draws without one. In
+        // Tetris the stack it reads happens to hold the material colour
+        // during full redraws, so the board and background were tinted
+        // twice there but once in the incremental frames that restore cells,
+        // and every cell a piece crossed came back brighter.
+        let tint = if generated.is_some() && vertex_colors.is_none() {
             self.live_decode_font_tint()
                 .unwrap_or(Rgba8::rgba(255, 255, 255, 255))
         } else {
