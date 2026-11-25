@@ -235,6 +235,8 @@ pub struct LiveGlState {
     /// Pointer to the descriptor passed to ordinal 45, stored so that ordinal 99
     /// can lazily read the texture name if the guest populated it after ordinal 45 returned.
     pub pending_ord45_desc_ptr: Option<u32>,
+    /// `pending_tex_name` came from an ordinal-45 descriptor, not a bind.
+    pub pending_from_desc: bool,
     /// GL texture name from the most recent OpenGLES:4 bind. Unlike
     /// `pending_tex_name`, this remains live after an upload and identifies
     /// the texture sampled by subsequent draws.
@@ -373,6 +375,7 @@ impl LiveGlState {
             resource_uploads_by_handle: HashMap::new(),
             pending_tex_name: None,
             pending_ord45_desc_ptr: None,
+            pending_from_desc: false,
             bound_tex_name: None,
             arrays: HashMap::new(),
             enabled_arrays: HashSet::new(),

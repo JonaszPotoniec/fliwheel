@@ -3270,6 +3270,17 @@ impl Eapp {
                 // uploads are kept and sampled.
                 let tex_name = if args[1] == 0 { DEFAULT_TEXTURE_NAME } else { args[1] };
                 if let Some(lg) = self.live_gl.as_mut() {
+                    // Tetris names each texture through an ordinal-45
+                    // descriptor and then binds 0 before its TexImage2D.
+                    // That bind is not an upload into texture 0: keep the
+                    // descriptor's name for the upload and leave draws
+                    // unbound, or every texture shares one name and draws
+                    // sample the wrong image.
+                    if args[1] == 0 && lg.pending_from_desc && lg.pending_tex_name.is_some() {
+                        lg.bound_tex_name = None;
+                        return 0;
+                    }
+                    lg.pending_from_desc = false;
                     // Keep the bind live after the upload. `pending_tex_name`
                     // is consumed by the next TexImage2D, while this state
                     // identifies the texture sampled by the next draw.
@@ -3688,6 +3699,7 @@ impl Eapp {
             if is_small_handle && is_gl_format {
                 if let Some(lg) = self.live_gl.as_mut() {
                     lg.pending_tex_name = Some(w1);
+                    lg.pending_from_desc = true;
                 }
             } else if !is_gl_format || !is_small_handle {
                 // Log the descriptor contents for RE when the capture fails
