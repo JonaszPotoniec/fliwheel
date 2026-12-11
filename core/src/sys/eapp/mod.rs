@@ -2974,16 +2974,13 @@ impl Eapp {
     }
 
     fn retail_gl_default(&self) -> bool {
-        // The live-GL inference path carries title-specific tuning for these
-        // three; every other title, including any FairPlay title fliwheel has
-        // never seen, gets the API-faithful renderer. Tetris draws its text
-        // through placeholder-UV text materials, Vortex has long-play evidence
-        // on live GL, and PAC-MAN renders identically either way. Texas
-        // Hold'em, Zuma, Bejeweled, Ms. PAC-MAN and Cubis 2 moved to the
-        // retail renderer on 2026-12-08: live GL drew their text and tutorial
-        // panels upside down and left out background layers, and the game
-        // state follows the same trajectory under both.
-        !matches!(self.metadata.title.as_str(), "AAAAA" | "12345")
+        // Live GL with its span fast paths for the scene builds its rules
+        // were tuned on: on the Y2 it draws Zuma in 18 ms a frame. Its
+        // orientation and layer rules are keyed on those ids, so every other
+        // build (the purchased copies on a player) draws through the retail
+        // renderer, which needs no tuning: live GL left them flipped or black.
+        // `FLIWHEEL_EAPP_GL_MODEL=live|retail` overrides.
+        !is_scene_title(&self.metadata.title)
     }
 
     #[allow(dead_code)]
@@ -3014,26 +3011,33 @@ impl Eapp {
     /// window paths the live-GL renderer uses.
     fn retail_gl_present(&mut self) {
         let Some(gl) = self.retail_gl.as_mut() else { return };
-        let fb = gl.framebuffer.clone();
         let draws = std::mem::take(&mut gl.draws_this_frame);
         let index = gl.frames_presented;
-        let mut hasher = DefaultHasher::new();
-        fb.hash(&mut hasher);
-        let hash = hasher.finish();
         {
             let mut frame = self.render_state.lock().unwrap();
-            for (dst, px) in frame.iter_mut().zip(fb.chunks_exact(3)) {
+            for (dst, px) in frame.iter_mut().zip(gl.framebuffer.chunks_exact(3)) {
                 // Opaque ARGB, as the live-GL path writes (Android blits it).
                 *dst = 0xff00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
             }
         }
         // Frontends that redraw on a new frame (Android) watch this.
         self.frame_seq.fetch_add(1, Ordering::Release);
+        // The hash and the RGBA copy feed only the startup capture: on the
+        // Y2 they cost a few milliseconds a frame for nothing.
+        if !self.startup_capture.enabled {
+            return;
+        }
+        let gl = self.retail_gl.as_ref().unwrap();
+        let mut hasher = DefaultHasher::new();
+        gl.framebuffer.hash(&mut hasher);
+        let hash = hasher.finish();
+        let rgba: Vec<_> = gl
+            .framebuffer
+            .chunks_exact(3)
+            .map(|p| rasterizer::Rgba8 { r: p[0], g: p[1], b: p[2], a: 255 })
+            .collect();
         if let Some(lg) = self.live_gl.as_mut() {
-            lg.presented_buffer = fb
-                .chunks_exact(3)
-                .map(|p| rasterizer::Rgba8 { r: p[0], g: p[1], b: p[2], a: 255 })
-                .collect();
+            lg.presented_buffer = rgba;
             let completed = live_gl::CompletedFrame {
                 index,
                 draw_count: draws,
@@ -15225,6 +15229,34 @@ fn manifest_guid(bundle_dir: &Path) -> Option<String> {
     (!guid.is_empty()).then(|| guid.to_ascii_uppercase())
 }
 
+/// The scene-decrypted builds fliwheel's per-title rules were written against, by executable stem.
+const SCENE_BUILDS: &[(&str, &str)] = &[
+    ("twa_1_1_2864394", "11002"),
+    ("testprep_1_1_2966736", "11050"),
+    ("testprep_1_1_2966737", "11052"),
+    ("vortex_1_1_2563290", "12345"),
+    ("mspacman_1_1_2805293", "14004"),
+    ("simsbowling_1_1_3002478", "1500C"),
+    ("simspool_1_1_3023310", "1500E"),
+    ("lost_1_1_2917525", "1B200"),
+    ("molly_1_1_3028618", "1C300"),
+    ("holdem_1_1_2563291", "33333"),
+    ("zuma_1_1_2563298", "44444"),
+    ("sudoku_1_1_2703081", "50513"),
+    ("solitaire_1_1_2703086", "50514"),
+    ("bejeweled_1_1_2563296", "55555"),
+    ("tetris_1_1_2563292", "66666"),
+    ("mahjong_1_1_2563294", "77777"),
+    ("minigolf_1_1_2563296", "88888"),
+    ("cubis2_1_1_2563292", "99999"),
+    ("pacman_1_1_2563976", "AAAAA"),
+];
+
+/// A title id that the per-title rules were tuned on (a scene build, or a manifest carrying one).
+fn is_scene_title(title: &str) -> bool {
+    title == "11051" || SCENE_BUILDS.iter().any(|(_, id)| *id == title)
+}
+
 /// The id every title-specific rule is keyed on.
 ///
 /// The scene-decrypted corpus renamed each bundle to a made-up id (`88888` for Mini Golf), and
@@ -15233,27 +15265,6 @@ fn manifest_guid(bundle_dir: &Path) -> Option<String> {
 /// that title's id. Rules hold build-specific addresses, so a different build of the same game is
 /// deliberately *not* mapped: it gets `fp-<executable stem>` and the generic retail paths.
 fn canonical_title(bundle_dir: &Path, executable_path: &Path) -> String {
-    const SCENE_BUILDS: &[(&str, &str)] = &[
-        ("twa_1_1_2864394", "11002"),
-        ("testprep_1_1_2966736", "11050"),
-        ("testprep_1_1_2966737", "11052"),
-        ("vortex_1_1_2563290", "12345"),
-        ("mspacman_1_1_2805293", "14004"),
-        ("simsbowling_1_1_3002478", "1500C"),
-        ("simspool_1_1_3023310", "1500E"),
-        ("lost_1_1_2917525", "1B200"),
-        ("molly_1_1_3028618", "1C300"),
-        ("holdem_1_1_2563291", "33333"),
-        ("zuma_1_1_2563298", "44444"),
-        ("sudoku_1_1_2703081", "50513"),
-        ("solitaire_1_1_2703086", "50514"),
-        ("bejeweled_1_1_2563296", "55555"),
-        ("tetris_1_1_2563292", "66666"),
-        ("mahjong_1_1_2563294", "77777"),
-        ("minigolf_1_1_2563296", "88888"),
-        ("cubis2_1_1_2563292", "99999"),
-        ("pacman_1_1_2563976", "AAAAA"),
-    ];
     let dir_name = bundle_dir
         .file_name()
         .and_then(|name| name.to_str())

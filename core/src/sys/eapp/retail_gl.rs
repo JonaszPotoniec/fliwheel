@@ -1269,8 +1269,236 @@ impl RetailGl {
             && (!self.no_modulate
                 || matches!(self.pipeline, 1 | 8 | 10 | 16 | 17)
                 || (tex_alpha_only && !colour_array));
+        let sgn = if area > 0.0 { 1.0 } else { -1.0 };
+        let max_x = max_x as usize;
+        // An axis-aligned 1:1 blit whose texel offset is a whole number and
+        // whose vertices share one colour (sprites, glyphs, backgrounds: 92%
+        // of the pixels Zuma and Bejeweled draw) takes the texel at that
+        // offset directly. The per-pixel barycentrics would land within float
+        // noise of the same texel centre; half-texel offsets, where that noise
+        // picks the texel, keep the general loop.
+        let blit = match tex {
+            Some(t) if one_to_one => {
+                // u = su * x + du and v = sv * y + dv with su, sv = +-1: the
+                // texture may run against the screen axes (Zuma's background
+                // has v = 241 - y).
+                let axis = |s: f32, pos: fn(&Vertex) -> f32, tc: fn(&Vertex) -> f32| {
+                    let d = tc(a) - s * pos(a);
+                    [b, c].iter().all(|p| (tc(p) - s * pos(p) - d).abs() < 1e-3).then_some(d)
+                };
+                let pick = |pos: fn(&Vertex) -> f32, tc: fn(&Vertex) -> f32| {
+                    [1.0f32, -1.0].iter().find_map(|&s| {
+                        let d = axis(s, pos, tc)?;
+                        // The sample position at pixel n is s * n + (s * 0.5 + d - 0.5).
+                        let off = s * 0.5 + d - 0.5;
+                        let k = off.round();
+                        ((off - k).abs() < 0.25).then_some((s as i64, k as i64))
+                    })
+                };
+                let uniform = [b, c].iter().all(|p| p.rgb == a.rgb && p.a == a.a);
+                match (uniform, pick(|p| p.x, |p| p.u), pick(|p| p.y, |p| p.w)) {
+                    (true, Some(u), Some(v)) => Some((t, u, v)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // Any other axis-aligned draw with one colour whose texture
+        // coordinates are linear in x and in y alone (u = su * x + du,
+        // v = sv * y + dv): buttons and panels Zuma samples a little smaller
+        // than 1:1. It samples as the general loop does, without the
+        // barycentrics.
+        let affine = match tex {
+            Some(t) if blit.is_none() => {
+                let fit = |pos: fn(&Vertex) -> f32, tc: fn(&Vertex) -> f32| {
+                    let vs = [a, b, c];
+                    let pairs = [(a, b), (b, c), (c, a)];
+                    let (p, q) = pairs
+                        .into_iter()
+                        .max_by(|x, y| {
+                            (pos(x.0) - pos(x.1)).abs().total_cmp(&(pos(y.0) - pos(y.1)).abs())
+                        })?;
+                    if (pos(p) - pos(q)).abs() < 0.5 {
+                        return None;
+                    }
+                    let s = (tc(q) - tc(p)) / (pos(q) - pos(p));
+                    let d = tc(p) - s * pos(p);
+                    vs.iter().all(|v| (tc(v) - (s * pos(v) + d)).abs() < 1e-3).then_some((s, d))
+                };
+                let uniform = [b, c].iter().all(|p| p.rgb == a.rgb && p.a == a.a);
+                match (uniform, fit(|p| p.x, |p| p.u), fit(|p| p.y, |p| p.w)) {
+                    (true, Some(u), Some(v)) => Some((t, u, v)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // Each edge as e(fx, fy) = k1 * fx + c0 + c1 * fy (signed so inside is
+        // >= 0) and the column where it crosses zero, x = xa + xb * fy: set
+        // up once, so a row pays no division or libm call (floorf, ceilf and
+        // float-to-i64 are calls on the Y2's ARMv7).
+        let edges = [(b, c), (c, a), (a, b)].map(|(p, q)| {
+            let k1 = (p.y - q.y) * sgn;
+            let c0 = (p.x * q.y - q.x * p.y) * sgn;
+            let c1 = (q.x - p.x) * sgn;
+            let (xa, xb) = if k1 != 0.0 { (-c0 / k1 - 0.5, -c1 / k1) } else { (0.0, 0.0) };
+            Edge { k1, c0, c1, xa, xb }
+        });
         for py in min_y..=(max_y as usize) {
-            for px in min_x..=(max_x as usize) {
+            let fy = py as f32 + 0.5;
+            // The columns the three edges allow on this row, a pixel wider on
+            // each side than solving them gives: the exact tests below still
+            // decide every pixel, so this only skips the ones they reject.
+            let (mut lo, mut hi) = (min_x as i32, max_x as i32);
+            // Columns at least two pixels inside every edge, where the blit
+            // below can skip the exact tests: empty when an edge is too flat
+            // to trust a two-pixel margin.
+            let (mut in_lo, mut in_hi) = (min_x as i32, max_x as i32);
+            for e in &edges {
+                if e.k1 == 0.0 {
+                    // A horizontal edge holds for the whole row or none of it.
+                    if e.c0 + e.c1 * fy < area.abs() * 1e-3 {
+                        in_lo = i32::MAX;
+                    }
+                    continue;
+                }
+                if e.k1.abs() < 0.5 {
+                    in_lo = i32::MAX;
+                    if e.k1.abs() < 1e-6 {
+                        continue;
+                    }
+                }
+                let x = e.xa + e.xb * fy;
+                if e.k1 > 0.0 {
+                    lo = lo.max(floor_i32(x) - 1);
+                    in_lo = in_lo.max(ceil_i32(x) + 2);
+                } else {
+                    hi = hi.min(ceil_i32(x) + 1);
+                    in_hi = in_hi.min(floor_i32(x) - 2);
+                }
+            }
+            if lo > hi {
+                continue;
+            }
+            let (lo, hi) = (lo as usize, hi as usize);
+            if let Some((t, (su, ku), (sv, kv))) = blit {
+                let ty = (sv * py as i64 + kv).clamp(0, t.h as i64 - 1) as usize;
+                let vtx = a.rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8);
+                let vertex_alpha = a.a.clamp(0.0, 1.0);
+                if (vertex_alpha * 255.0) as u8 == 0 {
+                    return;
+                }
+                // White, opaque, unmodulated: an opaque texel is the pixel.
+                let plain = vtx == [255; 3]
+                    && vertex_alpha == 1.0
+                    && !modulate_by_register
+                    && !t.alpha_only
+                    && !additive;
+                let row = if flip { FB_HEIGHT - 1 - py } else { py };
+                let shade = Shade {
+                    vtx,
+                    vertex_alpha,
+                    alpha_only: t.alpha_only,
+                    modulate: modulate_by_register.then_some(self.modulate),
+                    ignore_colour_key: self.ignore_colour_key,
+                };
+                let tw = t.w as i64;
+                let src_row = &t.rgba[ty * t.w * 4..(ty + 1) * t.w * 4];
+                let dst_row = &mut self.framebuffer[row * FB_WIDTH * 3..(row + 1) * FB_WIDTH * 3];
+                // A pixel near the row's ends, or whose texel lies off the
+                // texture: the exact edge tests, then the clamped texel.
+                let careful = |dst_row: &mut [u8], px: usize| {
+                    let fx = px as f32 + 0.5;
+                    let e0 = (b.x - fx) * (c.y - fy) - (c.x - fx) * (b.y - fy);
+                    let e1 = (c.x - fx) * (a.y - fy) - (a.x - fx) * (c.y - fy);
+                    let e2 = (a.x - fx) * (b.y - fy) - (b.x - fx) * (a.y - fy);
+                    if e0 * sgn < 0.0 || e1 * sgn < 0.0 || px >= FB_WIDTH {
+                        return;
+                    }
+                    // On the seam a quad's two triangles share, decide the
+                    // third edge as the general loop does (w2 = 1 - w0 - w1),
+                    // so seam pixels are drawn once or twice the same way.
+                    if e2 * sgn < area.abs() * 1e-3 && 1.0 - e0 / area - e1 / area < 0.0 {
+                        return;
+                    }
+                    let tx = (su * px as i64 + ku).clamp(0, tw - 1) as usize;
+                    blit_texel(&mut dst_row[px * 3..px * 3 + 3], &src_row[tx * 4..tx * 4 + 4], plain, additive, &shade);
+                };
+                // The columns two pixels inside every edge whose texels are on
+                // the texture: a straight copy along the row and texture row.
+                let (tlo, thi) = if su == 1 { (-ku, tw - 1 - ku) } else { (ku - (tw - 1), ku) };
+                let f_lo = (in_lo as i64).max(tlo).max(lo as i64);
+                let f_hi = (in_hi as i64).min(thi).min(hi as i64);
+                if f_lo > f_hi {
+                    for px in lo..=hi {
+                        careful(dst_row, px);
+                    }
+                    continue;
+                }
+                let (f_lo, f_hi) = (f_lo as usize, f_hi as usize);
+                for px in lo..f_lo {
+                    careful(dst_row, px);
+                }
+                let dst = dst_row[f_lo * 3..(f_hi + 1) * 3].chunks_exact_mut(3);
+                if su == 1 {
+                    let s0 = (f_lo as i64 + ku) as usize;
+                    let src = src_row[s0 * 4..(s0 + f_hi - f_lo + 1) * 4].chunks_exact(4);
+                    for (d, s) in dst.zip(src) {
+                        blit_texel(d, s, plain, additive, &shade);
+                    }
+                } else {
+                    let s0 = (ku - f_hi as i64) as usize;
+                    let src = src_row[s0 * 4..(s0 + f_hi - f_lo + 1) * 4].chunks_exact(4).rev();
+                    for (d, s) in dst.zip(src) {
+                        blit_texel(d, s, plain, additive, &shade);
+                    }
+                }
+                for px in f_hi + 1..=hi {
+                    careful(dst_row, px);
+                }
+                continue;
+            }
+            if let Some((t, (su, du), (sv, dv))) = affine {
+                let vtx = a.rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8);
+                let vertex_alpha = a.a.clamp(0.0, 1.0);
+                if (vertex_alpha * 255.0) as u8 == 0 {
+                    return;
+                }
+                let row = if flip { FB_HEIGHT - 1 - py } else { py };
+                let fv = sv * fy + dv;
+                for px in lo..=hi {
+                    let fx = px as f32 + 0.5;
+                    if (px as i32) < in_lo || px as i32 > in_hi {
+                        let e0 = (b.x - fx) * (c.y - fy) - (c.x - fx) * (b.y - fy);
+                        let e1 = (c.x - fx) * (a.y - fy) - (a.x - fx) * (c.y - fy);
+                        let e2 = (a.x - fx) * (b.y - fy) - (b.x - fx) * (a.y - fy);
+                        if e0 * sgn < 0.0 || e1 * sgn < 0.0 || px >= FB_WIDTH {
+                            continue;
+                        }
+                        if e2 * sgn < area.abs() * 1e-3 && 1.0 - e0 / area - e1 / area < 0.0 {
+                            continue;
+                        }
+                    }
+                    let fu = su * fx + du;
+                    let Some((mut rgb, mut alpha)) =
+                        sample_texel(t, fu, fv, one_to_one, vtx, vertex_alpha, self.ignore_colour_key)
+                    else {
+                        continue;
+                    };
+                    if modulate_by_register {
+                        for (v, m) in rgb.iter_mut().zip(&self.modulate) {
+                            *v = round_u8(*v as f32 * m);
+                        }
+                        alpha = round_u8(alpha as f32 * self.modulate[3]);
+                        if alpha < 8 && !self.ignore_colour_key {
+                            continue;
+                        }
+                    }
+                    put(&mut self.framebuffer, (row * FB_WIDTH + px) * 3, rgb, alpha, additive);
+                }
+                continue;
+            }
+            for px in lo..=hi {
                 let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
                 // The edge values' signs against the area's decide w0 < 0 and
                 // w1 < 0 without the divisions, which most of a triangle's
@@ -1301,87 +1529,9 @@ impl RetailGl {
                 if let Some(t) = tex {
                     let fu = w0 * a.u + w1 * b.u + w2 * c.u;
                     let fv = w0 * a.w + w1 * b.w + w2 * c.w;
-                    // Coordinates are in texels on this driver whatever the
-                    // target; sample bilinearly at texel centres, weighting
-                    // colour by alpha so colour-keyed magenta drops out.
-                    let sx = (fu - 0.5).max(0.0).min((t.w - 1) as f32);
-                    let sy = (fv - 0.5).max(0.0).min((t.h - 1) as f32);
-                    let (x0, y0) = (sx as usize, sy as usize);
-                    let (x1, y1) = ((x0 + 1).min(t.w - 1), (y0 + 1).min(t.h - 1));
-                    let (dx, dy) = (sx - x0 as f32, sy - y0 as f32);
-                    let at = |x: usize, y: usize| (y * t.w + x) * 4;
-                    if one_to_one {
-                        // A 1:1 blit takes the nearest texel whole: the
-                        // bilinear weights below would be one 1 and three 0s,
-                        // giving the same bytes.
-                        let p = at(if dx >= 0.5 { x1 } else { x0 }, if dy >= 0.5 { y1 } else { y0 });
-                        let a_t = t.rgba[p + 3];
-                        if a_t < 8 && !self.ignore_colour_key {
-                            continue;
-                        }
-                        alpha = round_u8(a_t as f32 * vertex_alpha);
-                        if alpha == 0 {
-                            continue;
-                        }
-                        if !t.alpha_only {
-                            let vtx = rgb;
-                            let chan = |i: usize| -> u8 { if a_t == 0 { 0 } else { t.rgba[p + i] } };
-                            rgb = [
-                                ((chan(0) as u32 * vtx[0] as u32 + 127) / 255) as u8,
-                                ((chan(1) as u32 * vtx[1] as u32 + 127) / 255) as u8,
-                                ((chan(2) as u32 * vtx[2] as u32 + 127) / 255) as u8,
-                            ];
-                        }
-                    } else {
-                    let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-                    let (dx, dy) = if one_to_one {
-                        (
-                            if dx >= 0.5 { 1.0 } else { 0.0 },
-                            if dy >= 0.5 { 1.0 } else { 0.0 },
-                        )
-                    } else {
-                        (dx, dy)
-                    };
-                    let w00 = (1.0 - dx) * (1.0 - dy);
-                    let w10 = dx * (1.0 - dy);
-                    let w01 = (1.0 - dx) * dy;
-                    let w11 = dx * dy;
-                    let (a00, a10, a01, a11) = (
-                        t.rgba[p00 + 3] as f32,
-                        t.rgba[p10 + 3] as f32,
-                        t.rgba[p01 + 3] as f32,
-                        t.rgba[p11 + 3] as f32,
-                    );
-                    let a_sum = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-                    let a_f = round_u8(a_sum);
-                    if a_f < 8 && !self.ignore_colour_key {
-                        continue;
-                    }
-                    // Texture alpha times the vertex alpha (1.0 unless a
-                    // four-component colour array supplies one).
-                    alpha = round_u8(a_f as f32 * vertex_alpha);
-                    if alpha == 0 {
-                        continue;
-                    }
-                    if !t.alpha_only {
-                        // The texture modulates the fragment colour: Cv = Cp * Cs.
-                        let vtx = rgb;
-                        let chan = |i: usize| -> u8 {
-                            if a_sum <= 0.0 {
-                                return 0;
-                            }
-                            let v = w00 * a00 * t.rgba[p00 + i] as f32
-                                + w10 * a10 * t.rgba[p10 + i] as f32
-                                + w01 * a01 * t.rgba[p01 + i] as f32
-                                + w11 * a11 * t.rgba[p11 + i] as f32;
-                            round_u8(v / a_sum)
-                        };
-                        rgb = [
-                            ((chan(0) as u32 * vtx[0] as u32 + 127) / 255) as u8,
-                            ((chan(1) as u32 * vtx[1] as u32 + 127) / 255) as u8,
-                            ((chan(2) as u32 * vtx[2] as u32 + 127) / 255) as u8,
-                        ];
-                    }
+                    match sample_texel(t, fu, fv, one_to_one, rgb, vertex_alpha, self.ignore_colour_key) {
+                        Some((c, a)) => (rgb, alpha) = (c, a),
+                        None => continue,
                     }
                 }
                 if modulate_by_register {
@@ -1394,27 +1544,182 @@ impl RetailGl {
                     }
                 }
                 let row = if flip { FB_HEIGHT - 1 - py } else { py };
-                let o = (row * FB_WIDTH + px) * 3;
-                if additive {
-                    let a = alpha as u32;
-                    for (v, &dst) in rgb.iter_mut().zip(&self.framebuffer[o..o + 3]) {
-                        let add = (*v as u32 * a + 127) / 255;
-                        *v = (dst as u32 + add).min(255) as u8;
-                    }
-                    self.framebuffer[o..o + 3].copy_from_slice(&rgb);
-                    continue;
-                }
-                if alpha < 255 {
-                    let a = alpha as u32;
-                    let inv = 255 - a;
-                    for (v, &dst) in rgb.iter_mut().zip(&self.framebuffer[o..o + 3]) {
-                        *v = ((*v as u32 * a + dst as u32 * inv + 127) / 255) as u8;
-                    }
-                }
-                self.framebuffer[o..o + 3].copy_from_slice(&rgb);
+                put(&mut self.framebuffer, (row * FB_WIDTH + px) * 3, rgb, alpha, additive);
             }
         }
     }
+}
+
+/// The fragment a texture gives at texel coordinates (fu, fv) under the
+/// vertex colour `vtx` and alpha: the nearest texel for a 1:1 draw, else
+/// bilinear at texel centres with colour weighted by alpha, so colour-keyed
+/// magenta drops out. None when the colour key or a zero alpha drops it.
+#[inline(always)]
+fn sample_texel(
+    t: &Texture,
+    fu: f32,
+    fv: f32,
+    nearest: bool,
+    vtx: [u8; 3],
+    vertex_alpha: f32,
+    ignore_colour_key: bool,
+) -> Option<([u8; 3], u8)> {
+    // Coordinates are in texels on this driver whatever the target.
+    let sx = (fu - 0.5).max(0.0).min((t.w - 1) as f32);
+    let sy = (fv - 0.5).max(0.0).min((t.h - 1) as f32);
+    let (x0, y0) = (sx as usize, sy as usize);
+    let (x1, y1) = ((x0 + 1).min(t.w - 1), (y0 + 1).min(t.h - 1));
+    let (dx, dy) = (sx - x0 as f32, sy - y0 as f32);
+    let at = |x: usize, y: usize| (y * t.w + x) * 4;
+    let tint = |c: [u8; 3]| -> [u8; 3] {
+        // The texture modulates the fragment colour: Cv = Cp * Cs.
+        [0, 1, 2].map(|i| ((c[i] as u32 * vtx[i] as u32 + 127) / 255) as u8)
+    };
+    if nearest {
+        // A 1:1 blit takes the nearest texel whole: the bilinear weights
+        // would be one 1 and three 0s, giving the same bytes.
+        let p = at(if dx >= 0.5 { x1 } else { x0 }, if dy >= 0.5 { y1 } else { y0 });
+        let a_t = t.rgba[p + 3];
+        if a_t < 8 && !ignore_colour_key {
+            return None;
+        }
+        let alpha = round_u8(a_t as f32 * vertex_alpha);
+        if alpha == 0 {
+            return None;
+        }
+        if t.alpha_only {
+            return Some((vtx, alpha));
+        }
+        let texel = if a_t == 0 { [0; 3] } else { [t.rgba[p], t.rgba[p + 1], t.rgba[p + 2]] };
+        return Some((tint(texel), alpha));
+    }
+    let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    let w00 = (1.0 - dx) * (1.0 - dy);
+    let w10 = dx * (1.0 - dy);
+    let w01 = (1.0 - dx) * dy;
+    let w11 = dx * dy;
+    let (a00, a10, a01, a11) = (
+        t.rgba[p00 + 3] as f32,
+        t.rgba[p10 + 3] as f32,
+        t.rgba[p01 + 3] as f32,
+        t.rgba[p11 + 3] as f32,
+    );
+    let a_sum = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+    let a_f = round_u8(a_sum);
+    if a_f < 8 && !ignore_colour_key {
+        return None;
+    }
+    // Texture alpha times the vertex alpha (1.0 unless a four-component
+    // colour array supplies one).
+    let alpha = round_u8(a_f as f32 * vertex_alpha);
+    if alpha == 0 {
+        return None;
+    }
+    if t.alpha_only {
+        return Some((vtx, alpha));
+    }
+    let texel = [0, 1, 2].map(|i| {
+        if a_sum <= 0.0 {
+            return 0;
+        }
+        let v = w00 * a00 * t.rgba[p00 + i] as f32
+            + w10 * a10 * t.rgba[p10 + i] as f32
+            + w01 * a01 * t.rgba[p01 + i] as f32
+            + w11 * a11 * t.rgba[p11 + i] as f32;
+        round_u8(v / a_sum)
+    });
+    Some((tint(texel), alpha))
+}
+
+struct Edge {
+    k1: f32,
+    c0: f32,
+    c1: f32,
+    xa: f32,
+    xb: f32,
+}
+
+/// `x.floor() as i32` and `x.ceil() as i32` with a native conversion (the
+/// cast saturates, as `as` does).
+#[inline(always)]
+fn floor_i32(x: f32) -> i32 {
+    let t = x as i32;
+    t - (x < t as f32) as i32
+}
+
+#[inline(always)]
+fn ceil_i32(x: f32) -> i32 {
+    let t = x as i32;
+    t + (x > t as f32) as i32
+}
+
+/// How a blit colours a texel: the vertex colour and alpha, the colour
+/// register when it modulates, and the colour key.
+struct Shade {
+    vtx: [u8; 3],
+    vertex_alpha: f32,
+    alpha_only: bool,
+    modulate: Option<[f32; 4]>,
+    ignore_colour_key: bool,
+}
+
+/// One blitted texel onto one framebuffer pixel, as the general loop shades a
+/// 1:1 sample. `plain` (white, opaque, unmodulated, not additive) copies an
+/// opaque texel as it is.
+#[inline(always)]
+fn blit_texel(d: &mut [u8], s: &[u8], plain: bool, additive: bool, shade: &Shade) {
+    let a_t = s[3];
+    if plain && a_t == 255 {
+        d.copy_from_slice(&s[..3]);
+        return;
+    }
+    if a_t < 8 && !shade.ignore_colour_key {
+        return;
+    }
+    let mut alpha = if shade.vertex_alpha == 1.0 {
+        a_t
+    } else {
+        round_u8(a_t as f32 * shade.vertex_alpha)
+    };
+    if alpha == 0 {
+        return;
+    }
+    let mut rgb = shade.vtx;
+    if !shade.alpha_only {
+        for i in 0..3 {
+            let chan = if a_t == 0 { 0 } else { s[i] as u32 };
+            rgb[i] = ((chan * shade.vtx[i] as u32 + 127) / 255) as u8;
+        }
+    }
+    if let Some(m) = shade.modulate {
+        for (v, m) in rgb.iter_mut().zip(&m) {
+            *v = round_u8(*v as f32 * m);
+        }
+        alpha = round_u8(alpha as f32 * m[3]);
+        if alpha < 8 && !shade.ignore_colour_key {
+            return;
+        }
+    }
+    put(d, 0, rgb, alpha, additive);
+}
+
+/// Writes one fragment: additive, blended by `alpha`, or opaque.
+#[inline(always)]
+fn put(framebuffer: &mut [u8], o: usize, mut rgb: [u8; 3], alpha: u8, additive: bool) {
+    if additive {
+        let a = alpha as u32;
+        for (v, &dst) in rgb.iter_mut().zip(&framebuffer[o..o + 3]) {
+            let add = (*v as u32 * a + 127) / 255;
+            *v = (dst as u32 + add).min(255) as u8;
+        }
+    } else if alpha < 255 {
+        let a = alpha as u32;
+        let inv = 255 - a;
+        for (v, &dst) in rgb.iter_mut().zip(&framebuffer[o..o + 3]) {
+            *v = ((*v as u32 * a + dst as u32 * inv + 127) / 255) as u8;
+        }
+    }
+    framebuffer[o..o + 3].copy_from_slice(&rgb);
 }
 
 /// `x.round().clamp(0.0, 255.0) as u8` without `f32::round`, which is a libm

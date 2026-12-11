@@ -133,12 +133,14 @@ fn is_save_name(name: &str) -> bool {
 
 impl Eapp {
     pub(super) fn retail_async_default(&self) -> bool {
-        // Legacy completion paths exist only for the titles tuned against them;
-        // everything else (including unseen FairPlay titles) is RetailOS-faithful.
-        !matches!(
-            self.metadata.title.as_str(),
-            "AAAAA" | "14004" | "55555" | "44444" | "99999" | "12345" | "33333"
-        )
+        // Our completion paths for the scene builds they were tuned on, except
+        // where the RetailOS model gets further at the same speed (50M-cycle
+        // runs): musika past its logo, Royal Solitaire and Mini Golf to their
+        // menus, Mahjong past the EA splash. Every other build gets the
+        // RetailOS model: our paths crash the Y2's purchased Bejeweled, Zuma,
+        // UNO and Block Breaker. `FLIWHEEL_EAPP_ASYNC_MODEL` overrides.
+        !super::is_scene_title(&self.metadata.title)
+            || matches!(self.metadata.title.as_str(), "1C300" | "50514" | "77777" | "88888")
     }
 
     #[allow(dead_code)]
