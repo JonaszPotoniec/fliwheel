@@ -43,6 +43,24 @@ pub mod reg;
 mod alignment;
 mod arm;
 mod example_mem;
+
+/// Per-instruction tracing, decided once: asking the logger on every
+/// instruction costs a filter walk even when the answer is no.
+#[inline(always)]
+pub(crate) fn trace_on() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = not asked yet, 1 = off, 2 = on.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = log::log_enabled!(target: "armv4t_emu::arm", log::Level::Trace);
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
 mod exception;
 mod mode;
 mod thumb;
@@ -112,8 +130,9 @@ pub trait Memory {
 pub struct Cpu {
     /// Registers
     reg: RegFile,
-    /// Set when a semihosting SWI (0x123456) is executed
-    pub swi_semihosting: bool,
+    /// Set when the last instruction was the ARM semihosting call
+    /// `SWI 0x123456`; the host services it and clears the flag.
+    pub semihost: bool,
     /// Disassembler
     #[cfg(feature = "advanced_disasm")]
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -143,7 +162,7 @@ impl Cpu {
     pub fn new() -> Cpu {
         let mut cpu = Cpu {
             reg: RegFile::new_empty(),
-            swi_semihosting: false,
+            semihost: false,
             #[cfg(feature = "advanced_disasm")]
             cs: Some(
                 Capstone::new()
@@ -225,21 +244,25 @@ impl Cpu {
     }
 
     /// Check if CPU is currently in Thumb mode.
+    #[inline]
     pub fn thumb_mode(&self) -> bool {
         (self.reg[reg::CPSR] & (1u32 << cpsr::T)) != 0
     }
 
     /// Manually set a register's value.
+    #[inline]
     pub fn reg_set(&mut self, mode: Mode, reg: Reg, val: u32) {
         self.reg.set(mode.reg_bank(), reg, val)
     }
 
     /// Returns a register's value.
+    #[inline]
     pub fn reg_get(&self, mode: Mode, reg: Reg) -> u32 {
         self.reg.get(mode.reg_bank(), reg)
     }
 
     /// Returns the current processor mode.
+    #[inline]
     pub fn mode(&self) -> Mode {
         self.reg.mode()
     }

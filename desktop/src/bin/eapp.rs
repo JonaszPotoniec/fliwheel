@@ -8,11 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc as chan;
 
 use fliwheel_core::gui::{ButtonCallback, RenderCallback, ScrollCallback, TakeControls};
-use fliwheel_core::sys::eapp::{Eapp, EappAudioEventQueue, EappBinds, EappKey};
+use fliwheel_core::sys::eapp::{
+    Eapp, EappAudioEventQueue, EappBinds, EappKey, AUDIO_EVENT_MUSIC, AUDIO_EVENT_MUSIC_PAUSE,
+    AUDIO_EVENT_PRELOAD, AUDIO_EVENT_VOICE, AUDIO_EVENT_VOICE_STOP,
+    AUDIO_EVENT_MUSIC_STOP,
+};
 use minifb::{Key, ScaleMode, Window, WindowOptions};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use structopt::StructOpt;
 
+#[path = "../ipg.rs"]
+mod ipg;
 mod library;
 use library::run_library_ui;
 
@@ -37,6 +43,11 @@ struct Args {
     /// Disable the minifb UI and run headless.
     #[structopt(long)]
     headless: bool,
+
+    /// Serve the agent control channel on ADDR (e.g. 127.0.0.1:7777); drive
+    /// it with `fliwheel-ctl`. Also read from FLIWHEEL_CONTROL.
+    #[structopt(long)]
+    control: Option<String>,
 }
 
 struct MinifbControls {
@@ -72,6 +83,8 @@ struct DesktopAudio {
     _stream: OutputStream,
     handle: OutputStreamHandle,
     voices: Vec<DesktopAudioVoice>,
+    /// The music player's one voice: a now-playing entry replaces it.
+    music: Option<Sink>,
 }
 
 struct DesktopAudioVoice {
@@ -80,6 +93,18 @@ struct DesktopAudioVoice {
 }
 
 const DESKTOP_AUDIO_VOICE_LIMIT: usize = 4;
+
+/// rodio's symphonia backend panics ("Seek errors should not occur during
+/// initialization") on some games' audio containers; treat that as an
+/// undecodable asset instead of letting it take the whole run down.
+fn decode_audio(file: File) -> Result<Decoder<BufReader<File>>, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Decoder::new(BufReader::new(file))
+    })) {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err("decoder panicked on this container".to_string()),
+    }
+}
 
 impl DesktopAudio {
     fn new() -> Option<Self> {
@@ -92,12 +117,39 @@ impl DesktopAudio {
                 _stream,
                 handle,
                 voices: Vec::new(),
+                music: None,
             }),
             Err(err) => {
                 warn!(target: "EAPP_AUDIO", "no desktop audio output: {}", err);
                 None
             }
         }
+    }
+
+    /// Start a now-playing entry, looping when the game set a repeat mode.
+    fn play_music(&mut self, path: Option<&Path>, repeat: bool) {
+        if let Some(m) = self.music.take() {
+            m.stop();
+        }
+        let Some(path) = path else { return };
+        let decoded = File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(decode_audio);
+        let source = match decoded {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(target: "EAPP_AUDIO", "could not play music {}: {}", path.display(), err);
+                return;
+            }
+        };
+        let Ok(sink) = Sink::try_new(&self.handle) else { return };
+        if repeat {
+            sink.append(source.buffered().repeat_infinite());
+        } else {
+            sink.append(source);
+        }
+        info!(target: "EAPP_AUDIO", "music {} repeat={}", path.display(), repeat);
+        self.music = Some(sink);
     }
 
     fn pump(&mut self, events: &EappAudioEventQueue) {
@@ -110,6 +162,61 @@ impl DesktopAudio {
             Err(_) => return,
         };
         for event in pending {
+            match event.resource_type {
+                AUDIO_EVENT_MUSIC_STOP => {
+                    if let Some(m) = self.music.take() {
+                        m.stop();
+                    }
+                    continue;
+                }
+                AUDIO_EVENT_MUSIC_PAUSE => {
+                    if let Some(m) = &self.music {
+                        if event.resource_index == 1 {
+                            m.pause();
+                        } else {
+                            m.play();
+                        }
+                    }
+                    continue;
+                }
+                AUDIO_EVENT_MUSIC => {
+                    self.play_music(event.host_path.as_deref(), event.resource_index != 0);
+                    continue;
+                }
+                AUDIO_EVENT_PRELOAD => continue,
+                AUDIO_EVENT_VOICE_STOP => {
+                    let tag = PathBuf::from(format!("voice:{}", event.resource_index));
+                    self.voices.retain(|v| {
+                        if v.path == tag {
+                            v.sink.stop();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    continue;
+                }
+                AUDIO_EVENT_VOICE => {
+                    // One sink per game source: a new trigger replaces it.
+                    let tag = PathBuf::from(format!("voice:{}", event.resource_index));
+                    self.voices.retain(|v| {
+                        if v.path == tag {
+                            v.sink.stop();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let Some(path) = event.host_path.as_deref() else { continue };
+                    let Ok(source) = File::open(path).map_err(|e| e.to_string()).and_then(decode_audio) else { continue };
+                    let Ok(sink) = Sink::try_new(&self.handle) else { continue };
+                    sink.set_volume(event.volume);
+                    sink.append(source.speed(event.rate));
+                    self.voices.push(DesktopAudioVoice { path: tag, sink });
+                    continue;
+                }
+                _ => {}
+            }
             let Some(path) = event.host_path else {
                 warn!(
                     target: "EAPP_AUDIO",
@@ -144,7 +251,7 @@ impl DesktopAudio {
                     continue;
                 }
             };
-            let source = match Decoder::new(BufReader::new(file)) {
+            let source = match decode_audio(file) {
                 Ok(source) => source,
                 Err(err) => {
                     warn!(
@@ -302,9 +409,11 @@ fn main() -> DynResult<()> {
     pretty_env_logger::formatted_builder()
         .filter(None, log::LevelFilter::Error)
         .filter(Some("fliwheel"), log::LevelFilter::Trace)
-        .filter(Some("EAPP_IMPORT"), log::LevelFilter::Info)
-        .filter(Some("EAPP_GL"), log::LevelFilter::Info)
-        .filter(Some("EAPP"), log::LevelFilter::Info)
+        // Per-call import and draw logging costs real frame time when a game
+        // is being played; RUST_LOG raises any of these for diagnostics.
+        .filter(Some("EAPP_IMPORT"), log::LevelFilter::Warn)
+        .filter(Some("EAPP_GL"), log::LevelFilter::Warn)
+        .filter(Some("EAPP"), log::LevelFilter::Warn)
         .filter(Some("armv4t_emu"), log::LevelFilter::Warn)
         .parse_filters(&std::env::var("RUST_LOG").unwrap_or_default())
         .init();
@@ -319,8 +428,32 @@ fn main() -> DynResult<()> {
         }
         return Ok(());
     };
+    // An `.ipg` is a zipped bundle: unpack it once into the cache and run that.
+    let bundle_dir = if ipg::is_ipg(&bundle_dir) {
+        ipg::unpack(&bundle_dir).map_err(|e| format!("{}: {}", bundle_dir.display(), e))?
+    } else {
+        bundle_dir
+    };
 
     let mut system = Eapp::from_bundle_dir(&bundle_dir)?;
+    if let Some(addr) = args
+        .control
+        .clone()
+        .or_else(|| std::env::var("FLIWHEEL_CONTROL").ok())
+    {
+        // Headless control runs in lockstep (the guest advances only during a
+        // `wait`), headed ones run freely for a person at the keyboard.
+        // FLIWHEEL_CONTROL_LOCKSTEP=0/1 overrides.
+        let lockstep = match std::env::var("FLIWHEEL_CONTROL_LOCKSTEP").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => args.headless,
+        };
+        system
+            .enable_control(&addr, lockstep)
+            .map_err(|e| format!("control channel {}: {}", addr, e))?;
+        eprintln!("control channel listening on {} (lockstep={})", addr, lockstep);
+    }
     if let Ok(spec) = std::env::var("EAPP_GL_TRACE") {
         if let Some((s, e)) = spec.split_once('-') {
             if let (Ok(start), Ok(end)) = (s.parse(), e.parse()) {
@@ -378,6 +511,14 @@ fn main() -> DynResult<()> {
         }
         return Ok(());
     }
+
+    // Headed play runs at the device's 30 frames per second unless
+    // FLIWHEEL_FPS says otherwise (0 = as fast as the host allows).
+    let fps = std::env::var("FLIWHEEL_FPS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(30.0);
+    system.set_frame_rate(Some(fps));
 
     let update_fb = system.render_callback();
     let audio_events = system.audio_event_queue();

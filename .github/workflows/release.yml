@@ -1,0 +1,65 @@
+name: Release
+
+# Push a tag like v1.0.0 (or run it by hand) to build the desktop installers. They are
+# uploaded as this run's artifacts; the release itself, with the locally signed Android
+# APK (scripts/release/android.sh), is published from a maintainer's machine:
+#   gh run download <run> -D dist && gh release create v1.0.0 dist/*/* fliwheel.apk
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            args: ""
+            bundle: target/release/bundle
+          - os: macos-latest
+            name: macos
+            args: "--target universal-apple-darwin"
+            bundle: target/universal-apple-darwin/release/bundle
+          - os: ubuntu-22.04
+            name: linux
+            args: ""
+            bundle: target/release/bundle
+    runs-on: ${{ matrix.os }}
+    env:
+      # The workspace keeps debug info in release builds for profiling; installers do not want it.
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux webview libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: app
+      - name: Runtime tests
+        run: cargo test --release -p fliwheel-runtime
+      - name: Build installers
+        working-directory: app
+        run: npx tauri build ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fliwheel-${{ matrix.name }}
+          path: |
+            ${{ matrix.bundle }}/msi/*.msi
+            ${{ matrix.bundle }}/nsis/*.exe
+            ${{ matrix.bundle }}/dmg/*.dmg
+            ${{ matrix.bundle }}/appimage/*.AppImage
+            ${{ matrix.bundle }}/deb/*.deb
+            ${{ matrix.bundle }}/rpm/*.rpm
+          if-no-files-found: error

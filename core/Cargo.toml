@@ -1,4 +1,5 @@
 [package]
+license = "GPL-3.0-or-later"
 name = "fliwheel-core"
 version = "0.1.0"
 authors = ["Daniel Prilik <danielprilik@gmail.com>"]
@@ -13,3 +14,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 armv4t_emu = { git = "https://github.com/daniel5151/armv4t_emu.git" }
+aes = "0.8"

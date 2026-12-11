@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fliwheel_core::gui::{ButtonCallback, RenderCallback, ScrollCallback, TakeControls};
-use fliwheel_core::sys::eapp::{Eapp, EappAudioEventQueue, EappKey};
+use fliwheel_core::sys::eapp::{Eapp, EappAudioEventQueue, EappKey, AUDIO_EVENT_PRELOAD};
 use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -356,8 +356,12 @@ pub extern "system" fn Java_com_themoon_y1_games_FliwheelBridge_nativePollAudio(
     let session = unsafe { &mut *(handle as *mut EmulatorSession) };
 
     let next_path = {
+        // Only sounds to play now: a preload event names a sample the game
+        // loaded for later, and stop events carry no file.
         let mut queue = session.audio_queue.lock().unwrap();
-        queue.pop_front().and_then(|event| event.host_path)
+        std::iter::from_fn(|| queue.pop_front())
+            .filter(|event| event.resource_type != AUDIO_EVENT_PRELOAD)
+            .find_map(|event| event.host_path)
     };
 
     if let Some(path) = next_path {

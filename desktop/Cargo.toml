@@ -1,4 +1,5 @@
 [package]
+license = "GPL-3.0-or-later"
 name = "fliwheel-desktop"
 version = "0.1.0"
 authors = ["Daniel Prilik <danielprilik@gmail.com>"]
@@ -9,6 +10,7 @@ default = ["minifb"]
 
 [dependencies]
 fliwheel-core = { path = "../core/" }
+fliwheel-runtime = { path = "../runtime/" }
 
 log = "0.4"
 pretty_env_logger = "0.3"

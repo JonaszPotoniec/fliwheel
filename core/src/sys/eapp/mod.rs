@@ -14,12 +14,19 @@ use armv4t_emu::{reg, Cpu, Mode as ArmMode};
 use chrono::{Datelike, Local, Timelike};
 use thiserror::Error;
 
+mod control;
+mod fairplay;
 mod gl_decode;
 mod gl_trace;
 mod live_gl;
 mod rasterizer;
 mod retail_files;
 mod save_store;
+mod music;
+mod nano;
+mod nano_gl;
+mod retail_gl;
+mod retail_io;
 mod usse;
 pub use gl_decode::{
     bytes_from_snapshot, decode_fixed_16_16, first_frame, fixed_words_from_snapshot,
@@ -78,6 +85,33 @@ const SAVE_DIR: &str = ".fliwheel-saves";
 const RAW_PCM_PTR_FIELD: u32 = 0x1000;
 const LEGACY_SAVE_DIR: &str = ".clicky-saves";
 
+thread_local! {
+    /// The process environment does not change while a title runs, and the
+    /// interpreter consults it from per-instruction and per-import paths.
+    /// On Windows each lookup is a locked, UTF-16 converting OS call, which
+    /// measured at 18% of all emulation time before this cache.
+    static ENV_CACHE: std::cell::RefCell<HashMap<String, Option<std::ffi::OsString>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    ENV_CACHE.with(|cache| {
+        if let Some(value) = cache.borrow().get(name) {
+            return value.clone();
+        }
+        let value = std::env::var_os(name);
+        cache.borrow_mut().insert(name.to_string(), value.clone());
+        value
+    })
+}
+
+fn env_var(name: &str) -> Result<String, std::env::VarError> {
+    match env_os(name) {
+        Some(value) => value.into_string().map_err(std::env::VarError::NotUnicode),
+        None => Err(std::env::VarError::NotPresent),
+    }
+}
+
 /// Read a fliwheel runtime option by its suffix. New callers use the
 /// `FLIWHEEL_` namespace; the old `CLICKY_` spelling remains a deliberate,
 /// centralized compatibility alias for existing experiments and scripts.
@@ -86,26 +120,17 @@ const LEGACY_SAVE_DIR: &str = ".clicky-saves";
 /// remembered: several are consulted on every import call or frame, and the
 /// environment does not change while a title runs.
 fn fliwheel_var_os(suffix: &str) -> Option<std::ffi::OsString> {
-    thread_local! {
-        static OPTIONS: std::cell::RefCell<HashMap<String, Option<std::ffi::OsString>>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
-    OPTIONS.with(|options| {
-        if let Some(value) = options.borrow().get(suffix) {
-            return value.clone();
-        }
-        let current = format!("FLIWHEEL_{}", suffix);
-        let legacy = format!("{}{}", LEGACY_ENV_PREFIX, suffix);
-        let value = std::env::var_os(current).or_else(|| std::env::var_os(legacy));
-        options.borrow_mut().insert(suffix.to_string(), value.clone());
-        value
-    })
+    let current = format!("FLIWHEEL_{}", suffix);
+    let legacy = format!("{}{}", LEGACY_ENV_PREFIX, suffix);
+    env_os(&current).or_else(|| env_os(&legacy))
 }
 
 fn fliwheel_var(suffix: &str) -> Result<String, std::env::VarError> {
-    match fliwheel_var_os(suffix) {
-        Some(value) => value.into_string().map_err(std::env::VarError::NotUnicode),
-        None => Err(std::env::VarError::NotPresent),
+    let current = format!("FLIWHEEL_{}", suffix);
+    match env_var(&current) {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => env_var(&format!("{}{}", LEGACY_ENV_PREFIX, suffix)),
+        Err(error) => Err(error),
     }
 }
 
@@ -120,7 +145,7 @@ fn tetris_async3_complete() -> bool {
 }
 
 fn env_bool_or_default(name: &str, default: bool) -> bool {
-    std::env::var(name)
+    env_var(name)
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(default)
 }
@@ -251,8 +276,6 @@ const WORK_RAM_SIZE: usize = 64 * 1024 * 1024;
 const HW_STUB_BASE: u32 = 0x1400_0000;
 /// Internal name for GL's default texture object (name 0).
 const DEFAULT_TEXTURE_NAME: u32 = 0x7fff_0000;
-/// Guest addresses below this read as zero when `zero_null_page_reads` is set.
-const NULL_PAGE_SIZE: u32 = 0x1000;
 const HW_STUB_SIZE: usize = 0x400_0000; // 64 MiB - covers entire 0x14000000..0x18000000 gap
                                         // (DMA channel register banks at 64KB strides: 0x14000000, 0x14010000, 0x14020000, etc.)
 
@@ -587,9 +610,45 @@ pub struct EappAudioEvent {
     pub resource_type: u32,
     pub resource_index: u32,
     pub host_path: Option<PathBuf>,
+    /// Playback speed (1.0 = as recorded); a PCM voice's pitch.
+    pub rate: f32,
+    /// Gain, 0.0 to 1.0.
+    pub volume: f32,
 }
 
 pub type EappAudioEventQueue = Arc<Mutex<VecDeque<EappAudioEvent>>>;
+/// A finger resting on the click wheel: its position byte and when it was last reported.
+pub type WheelTouch = Arc<Mutex<Option<(u8, std::time::Instant)>>>;
+
+/// `resource_type` of a PCM effect voice: `resource_index` is the game's
+/// source handle; a new trigger on the same handle replaces the old one.
+pub const AUDIO_EVENT_VOICE: u32 = 0x5643_4500;
+/// `resource_type` of an event that stops the voice `resource_index`.
+pub const AUDIO_EVENT_VOICE_STOP: u32 = 0x5643_5354;
+/// `resource_type` of an event that names a sample the game has loaded, so
+/// a frontend can decode it before its first use. Not to be played.
+pub const AUDIO_EVENT_PRELOAD: u32 = 0x5052_454c;
+
+/// `resource_type` of an audio event that starts a now-playing entry.
+pub const AUDIO_EVENT_MUSIC: u32 = 0x5354_524d;
+/// `resource_type` of an audio event that stops the music player.
+pub const AUDIO_EVENT_MUSIC_STOP: u32 = 0x5354_4f50;
+/// `resource_type` of an audio event that pauses (index 1) or resumes
+/// (index 0) the music player. A `AUDIO_EVENT_MUSIC` event's index is the
+/// repeat mode: non-zero loops the entry.
+pub const AUDIO_EVENT_MUSIC_PAUSE: u32 = 0x5041_5553;
+
+#[derive(Debug, Clone)]
+enum NowPlaying {
+    /// A bundle file the game registered with `Audio:40`.
+    Stream(String),
+    /// An index into the music library.
+    Track(usize),
+}
+
+/// Opaque handles the Metadata framework hands out.
+const TRACK_HANDLE_BASE: u32 = 0x4d54_0000;
+const NAME_HANDLE_BASE: u32 = 0x4d4e_0000;
 
 #[derive(Debug, Clone)]
 pub struct EappMetadata {
@@ -747,9 +806,20 @@ pub struct Eapp {
     header: EappHeader,
     imports: Vec<BoundImport>,
     trampoline_to_import: HashMap<u32, usize>,
+    trampoline_span: u32,
     /// Imports already reported once, by index into `imports`.
-    logged_imports: Vec<bool>,
-    recent_pcs: VecDeque<u32>,
+    reported_imports: Vec<bool>,
+    logged_imports: HashSet<(String, u32)>,
+    /// The image imports the nano 3G / classic framework table (`nano.rs`).
+    nano_abi: bool,
+    nano_next_name: u32,
+    nano_frames_presented: u64,
+    nano_fb: [u32; 2],
+    nano_fb_index: usize,
+    nano_users: nano::NanoUsers,
+    nano_gl: nano_gl::NanoGl,
+    /// The last distinct PCs, oldest at `.1`, for hang and fault reports.
+    recent_pcs: ([u32; RECENT_PC_LIMIT], usize),
     input_state: Arc<Mutex<EappInputState>>,
     /// Previous logical InputEvents event-id mask. The firmware event-list API
     /// reports button transitions (press/release nodes), not a permanently
@@ -814,6 +884,18 @@ pub struct Eapp {
     input_script_wheel_frame: Option<u64>,
     /// Total CPU steps executed (for throttling DMA present checks)
     step_counter: u64,
+    hang_watch: (u64, u64),
+    hang_limit: u64,
+    /// Virtual-clock busy-wait detection: (frame, polls this frame, step of the last poll).
+    clock_spin: (u64, u32, u64),
+    /// Per-instruction diagnostics, read from the environment once:
+    /// (FLIWHEEL_PC_HIST, EAPP_STRING_TRACE).
+    pc_hooks: (bool, bool),
+    /// Per-instruction hooks that belong to one title: (Tetris 66666,
+    /// Vortex 12345), decided once instead of comparing titles every step.
+    title_hooks: (bool, bool),
+    /// An environment switch turned on one of `step`'s RE hooks.
+    step_hooks_env: bool,
     pending_guest_calls: VecDeque<PendingGuestCall>,
     /// Number of callbacks that were already due when the current callback
     /// batch began. Callbacks queued while servicing one of those callbacks
@@ -868,6 +950,40 @@ pub struct Eapp {
     /// same ordinal numbers for its pause-menu save store that Tetris uses for
     /// direct reads, so keep write position separate from the read path.
     async_file_offsets: HashMap<u32, usize>,
+    /// RetailOS-faithful AsyncFileIO state; see `retail_io`.
+    retail_io: retail_io::RetailAsyncIo,
+    /// API-faithful OpenGLES renderer; see `retail_gl`. `None` keeps the
+    /// live-GL inference path.
+    retail_gl: Option<retail_gl::RetailGl>,
+    /// Agent-native control channel; see `control`.
+    control: Option<control::ControlState>,
+    /// The now-playing list: `miscTBD:14` resolves a name, `Audio:40`
+    /// registers it as a stream, `Metadata:127` appends a library track,
+    /// `Audio:43` plays one by index and `Metadata:134` counts them (the
+    /// stream half measured by ipod-emulator).
+    now_playing: Vec<NowPlaying>,
+    pending_stream_name: Option<String>,
+    /// `Metadata:62`, the now-playing playlist: handed back, never read.
+    metadata_playlist: u32,
+    /// The synthetic music library behind Metadata, loaded on first use.
+    music: Option<music::MusicLibrary>,
+    /// Index into `now_playing` of the entry `Audio:43` started, if any.
+    now_playing_index: Option<usize>,
+    /// The player's transport state as `Audio:47`/`Audio:56` report it:
+    /// 0 stopped, 1 playing, 2 paused.
+    player_state: u32,
+    /// Frame at which the current entry started, for its play position.
+    player_started_frame: u64,
+    /// Frame at which the playing entry's audio runs out (repeat off only).
+    player_end_frame: Option<u64>,
+    /// Frame at which the player was paused, while paused.
+    player_paused_at: Option<u64>,
+    /// `Audio:48` repeat mode: 0 off, 1 one, 2 all.
+    player_repeat: u32,
+    /// Minimum wall time per guest frame for headed play; `None` runs flat out.
+    frame_period: Option<std::time::Duration>,
+    last_frame_at: Option<Instant>,
+    virtual_clock_last: u64,
     next_async_file_handle: u32,
     /// Streams opened through the RetailOS file-service contract (see
     /// `handle_retail_async_file_io`).
@@ -894,6 +1010,8 @@ pub struct Eapp {
     /// source. Keep this separate from host-path identity so the two halves
     /// of the ABI cannot accidentally alias one another.
     audio_fields: HashMap<(u32, u32), u32>,
+    /// Each PCM source's WAV, keyed by what it was written from.
+    pcm_wavs: HashMap<u32, ((u32, u32, u32, u32, u32), PathBuf)>,
     /// PopCap titles register each sound source immediately before its async
     /// WAV header read. Keep the most recent source until that read supplies
     /// the host path, then bind the path to the synthetic handle.
@@ -920,6 +1038,15 @@ pub struct Eapp {
     /// bank. The guest's Audio:0 r2 value is the stable 0..26 bank index.
     holdem_sfx_paths: Vec<PathBuf>,
     audio_events: EappAudioEventQueue,
+    /// A finger resting on the wheel, from a frontend: the position byte and when it
+    /// was last reported. Only the latest counts, and it lapses shortly after the
+    /// reports stop (the finger lifted).
+    live_touch: WheelTouch,
+    /// What the guest's frame callback returned last.
+    last_frame_result: u32,
+    /// The frame of the last file call, and the frame the game first asked to quit.
+    last_io_frame: u64,
+    exit_requested_at: Option<u64>,
     /// Directory entries from most recent AsyncFileIO:7 directory enumeration.
     /// Stored so the game can query pack names via subsequent calls.
     async_dir_entries: Vec<String>,
@@ -1013,12 +1140,6 @@ struct EappBus {
     /// keep it title-scoped until the same contract is verified for every
     /// decrypted eApp.
     zero_unmapped_reads: bool,
-    /// Read the null page as zeros. On the iPod low memory is mapped, so a
-    /// read through a null pointer returns bytes instead of faulting. iQuiz
-    /// relies on it: its idle-quit save copies the player name with
-    /// `strcpy(buf, name.c_str())`, and before a name is entered that
-    /// pointer is null (fault at 0x18001c18).
-    zero_null_page_reads: bool,
     /// PR #3's direct HLE runner also makes stores to an unmapped address a
     /// no-op. Keep this opt-in for the Vortex A/B because the existing
     /// surface workaround intentionally relies on mapped backing storage.
@@ -1145,12 +1266,7 @@ impl Eapp {
             }
         }
         let executable_path = find_game_executable(&bundle_dir)?;
-        let raw_title = bundle_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| executable_path.display().to_string());
-        let title = canonicalize_game_title(&raw_title, &bundle_dir);
+        let title = canonical_title(&bundle_dir, &executable_path);
         let metadata = EappMetadata {
             title,
             bundle_dir,
@@ -1163,10 +1279,6 @@ impl Eapp {
     pub fn from_image(image: EappImage) -> Result<Eapp, EappBuildError> {
         let game_id = image.metadata.title.replace(' ', "_").to_ascii_lowercase();
         let zero_unmapped_reads = image.metadata.title == "12345";
-        let zero_null_page_reads = matches!(
-            image.metadata.title.as_str(),
-            "11002" | "11050" | "11051" | "11052"
-        );
         let zero_unmapped_writes = image.metadata.title == "12345"
             && fliwheel_var_os("VORTEX_PR3_GL165").is_some();
         let render_state = Arc::new(Mutex::new(vec![DEFAULT_FRAMEBUFFER; SCREEN_PIXELS]));
@@ -1179,12 +1291,16 @@ impl Eapp {
         cpu.reg_set(ArmMode::Supervisor, reg::SP, STACK_TOP);
         cpu.reg_set(ArmMode::User, reg::LR, BOOTSTRAP_RETURN_PC);
 
+        let nano_abi = Eapp::detect_nano_abi(
+            &image.imports.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+        );
         let mut patched_image = image.image.clone();
         let mut imports = Vec::new();
         let mut trampoline_to_import = HashMap::new();
         let mut trampoline_addr = TRAMPOLINE_BASE;
 
         for module in &image.imports {
+            info!(target: "EAPP", "import module {} x{}", module.name, module.count);
             for ordinal in 0..module.count {
                 let import_idx = imports.len();
                 let literal_addr = module.literals_addr + ordinal * 4;
@@ -1202,6 +1318,20 @@ impl Eapp {
         }
 
         let import_count = imports.len();
+        // `FLIWHEEL_DUMP_IMAGE=path`: write the decrypted image with its import
+        // literals already pointing at the trampolines, plus `path.imports`
+        // ("module count" per line, in trampoline order), for offline study.
+        if let Some(path) = fliwheel_var_os("DUMP_IMAGE") {
+            let path = PathBuf::from(path);
+            let _ = fs::write(&path, &patched_image);
+            let table: String = image
+                .imports
+                .iter()
+                .map(|m| format!("{} {}\n", m.name, m.count))
+                .collect();
+            let _ = fs::write(path.with_extension("imports"), table);
+        }
+
         let mapped_image_len = patched_image.len() + IMAGE_RAM_SLACK;
         let mut image_ram = Ram::new(mapped_image_len);
         let image_zeroes = vec![0u8; mapped_image_len];
@@ -1234,7 +1364,6 @@ impl Eapp {
                 game_heap,
                 dma_framebuf: Ram::new(320 * 240 * 2), // RGB565 320×240
                 zero_unmapped_reads,
-                zero_null_page_reads,
                 zero_unmapped_writes,
                 uncached_sdram_alias: fliwheel_var_os("EAPP_UNCACHED_ALIAS").is_some(),
                 hw_control_value: Self::parse_hw_control_value_env(),
@@ -1264,12 +1393,27 @@ impl Eapp {
                 watch_frame_window: Self::parse_watch_frames_env(),
                 watch_frame: 0,
             },
+            title_hooks: (image.metadata.title == "66666", image.metadata.title == "12345"),
+            step_hooks_env: fliwheel_var_os("EAPP_ASYNC3_COMPLETE").is_some()
+                || fliwheel_var_os("EAPP_HOST_EVENT_FLAGS").is_some()
+                || fliwheel_var_os("EAPP_AUDIO_SLOT_BIT").is_some()
+                || env_os("EAPP_TEXAS_TRACE").is_some()
+                || texgen_verbose_enabled(),
             metadata: image.metadata,
             header: image.header,
             imports,
             trampoline_to_import,
-            logged_imports: vec![false; import_count],
-            recent_pcs: VecDeque::with_capacity(RECENT_PC_LIMIT),
+            trampoline_span: trampoline_addr.wrapping_sub(TRAMPOLINE_BASE),
+            reported_imports: vec![false; import_count],
+            logged_imports: HashSet::new(),
+            nano_abi,
+            nano_next_name: 0,
+            nano_frames_presented: 0,
+            nano_fb: [0; 2],
+            nano_fb_index: 0,
+            nano_users: nano::NanoUsers::default(),
+            nano_gl: nano_gl::NanoGl::default(),
+            recent_pcs: ([0; RECENT_PC_LIMIT], 0),
             input_state,
             input_event_prev_mask: 0,
             input_event_reversed_owner: None,
@@ -1297,6 +1441,10 @@ impl Eapp {
             stop_frame: Self::parse_stop_frame_env(),
             input_script_wheel_frame: None,
             step_counter: 0,
+            hang_watch: (0, 0),
+            hang_limit: fliwheel_var_os("EAPP_HANG_STEPS").and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(200_000_000),
+            clock_spin: (u64::MAX, 0, 0),
+            pc_hooks: (std::env::var_os("FLIWHEEL_PC_HIST").is_some(), string_trace_enabled),
             pending_guest_calls: VecDeque::new(),
             guest_callback_batch_remaining: 0,
             staged_files: HashMap::new(),
@@ -1325,6 +1473,22 @@ impl Eapp {
             async_pending_requests: HashSet::new(),
             async_open_files: HashMap::new(),
             async_file_offsets: HashMap::new(),
+            retail_io: Default::default(),
+            retail_gl: None,
+            control: None,
+            now_playing: Vec::new(),
+            pending_stream_name: None,
+            metadata_playlist: 0,
+            music: None,
+            now_playing_index: None,
+            player_state: 0,
+            player_started_frame: 0,
+            player_end_frame: None,
+            player_paused_at: None,
+            player_repeat: 0,
+            frame_period: None,
+            last_frame_at: None,
+            virtual_clock_last: 0,
             next_async_file_handle: 1,
             retail_files: RetailFiles::default(),
             save_store: SaveStore::new(save_root),
@@ -1334,6 +1498,7 @@ impl Eapp {
             audio_handles: HashMap::new(),
             next_audio_handle: 1,
             audio_fields: HashMap::new(),
+            pcm_wavs: HashMap::new(),
             audio_pending_asset_handle: None,
             audio_pacman_pending_handles: VecDeque::new(),
             audio_mspacman_pending_asset_paths: VecDeque::new(),
@@ -1343,6 +1508,10 @@ impl Eapp {
             vortex_sfx_bind_index: 0,
             holdem_sfx_paths: Vec::new(),
             audio_events: Arc::new(Mutex::new(VecDeque::new())),
+            live_touch: Arc::new(Mutex::new(None)),
+            last_frame_result: 0,
+            last_io_frame: 0,
+            exit_requested_at: None,
             async_dir_entries: Vec::new(),
             async_dir_index: 0,
             async_dir_handle: 0,
@@ -1462,6 +1631,35 @@ impl Eapp {
     /// queue without taking ownership of the EAPP runner.
     pub fn audio_event_queue(&self) -> EappAudioEventQueue {
         Arc::clone(&self.audio_events)
+    }
+
+    /// The shared finger-on-the-wheel slot: store `Some((position, Instant::now()))` on
+    /// every report while the finger rests (position 0 = right, 64 = top, counter-clockwise).
+    pub fn wheel_touch(&self) -> WheelTouch {
+        Arc::clone(&self.live_touch)
+    }
+
+    /// Whether the game has quit back to the iPod's menu and finished saving.
+    ///
+    /// A game asks to quit by setting the first byte of its application object (the
+    /// object RetailOS hands it at launch) to 6; it is 1 while the game runs. Seen in
+    /// EA (Tetris, Sudoku, Spore), PopCap (Peggle, Bejeweled), Mini Golf and Texas
+    /// Hold'em. Several are still saving when they set it, so this waits until the
+    /// state has held for 45 frames and no file call has come for 30.
+    pub fn guest_finished(&mut self) -> bool {
+        if self.app_object == 0 || self.bootstrap_phase != BootstrapPhase::Running {
+            return false;
+        }
+        let state = self.read_guest_bytes(self.app_object, 1).map(|b| b[0]).unwrap_or(0);
+        if state != 6 {
+            self.exit_requested_at = None;
+            return false;
+        }
+        if self.exit_requested_at.is_none() {
+            info!(target: "EAPP", "frame {}: the game asked to quit (app state 6)", self.frame_counter);
+        }
+        let at = *self.exit_requested_at.get_or_insert(self.frame_counter);
+        self.frame_counter.saturating_sub(at) >= 45 && self.frame_counter.saturating_sub(self.last_io_frame) >= 30
     }
 
     pub fn render_callback(&self) -> RenderCallback {
@@ -2249,7 +2447,21 @@ impl Eapp {
         // DMA-only frame present. Throttle to ~every 10K steps to avoid overhead.
         // Only inject if no GL frame is currently active (avoid double-begin).
         self.step_counter += 1;
-        // step_counter updated
+        // A frame that never ends: say where the guest is spinning, once.
+        if self.frame_counter != self.hang_watch.0 {
+            self.hang_watch = (self.frame_counter, self.step_counter);
+        } else if self.step_counter - self.hang_watch.1 == self.hang_limit {
+            let mode = self.cpu.mode();
+            let regs: Vec<String> = (0..16u8).map(|r| format!("{:08x}", self.cpu.reg_get(mode, r))).collect();
+            warn!(
+                target: "EAPP",
+                "frame {} has run {} instructions without ending; recent pc trace: {} regs={}",
+                self.frame_counter,
+                self.hang_limit,
+                self.format_recent_pcs(),
+                regs.join(" ")
+            );
+        }
         if self.bus.hw_dma_dirty
             && self.live_gl.is_some()
             && self.step_counter % 10000 == 0
@@ -2262,6 +2474,24 @@ impl Eapp {
             self.maybe_present_dma_frame();
         }
         let pc = self.cpu.reg_get(self.cpu.mode(), reg::PC);
+        self.record_pc(pc);
+        // Surface the current PC to the bus so write-watchpoint hits can be
+        // tagged with the writer's PC. Set before `cpu.step`, which may emit
+        // memory writes for the instruction at `pc`.
+        self.bus.previous_pc = self.bus.pending_pc;
+        self.bus.previous_lr = self.bus.pending_lr;
+        self.bus.pending_pc = pc;
+        self.bus.watch_frame = self.frame_counter;
+        // Only write watchpoints read the register snapshot.
+        if self.bus.watch.is_some() {
+        let mode = self.cpu.mode();
+        for idx in 0..4 {
+            self.bus.pending_regs[idx] = self.cpu.reg_get(mode, idx as u8);
+        }
+        self.bus.pending_lr = self.cpu.reg_get(mode, reg::LR);
+        self.bus.pending_sp = self.cpu.reg_get(mode, reg::SP);
+        self.bus.trace_memcpy(pc);
+        }
         if pc == BOOTSTRAP_RETURN_PC || (pc == 0 && self.bootstrap_phase != BootstrapPhase::Done) {
             self.handle_bootstrap_return();
             return Ok(());
@@ -2270,27 +2500,19 @@ impl Eapp {
             self.handle_guest_callback_return();
             return Ok(());
         }
-        if (TRAMPOLINE_BASE..TRAMPOLINE_BASE + 0x10000).contains(&pc) {
+        // Trampolines sit in one contiguous block: test the range before hashing.
+        if pc.wrapping_sub(TRAMPOLINE_BASE) < self.trampoline_span {
             if let Some(&import_idx) = self.trampoline_to_import.get(&pc) {
                 self.handle_import(import_idx)?;
                 return Ok(());
             }
         }
-        if self.bus.watch.is_some() || self.bus.memcpy_trace_remaining > 0 {
-            self.record_pc(pc);
-            self.bus.previous_pc = self.bus.pending_pc;
-            self.bus.previous_lr = self.bus.pending_lr;
-            self.bus.pending_pc = pc;
-            self.bus.watch_frame = self.frame_counter;
-            let mode = self.cpu.mode();
-            for idx in 0..4 {
-                self.bus.pending_regs[idx] = self.cpu.reg_get(mode, idx as u8);
-            }
-            self.bus.pending_lr = self.cpu.reg_get(mode, reg::LR);
-            self.bus.pending_sp = self.cpu.reg_get(mode, reg::SP);
-            self.bus.trace_memcpy(pc);
-        }
 
+        // Everything up to `cpu.step` watches for particular PCs, for one
+        // title or one diagnostic. Skipping the lot when none of them can
+        // fire makes every instruction cheaper (Spore draws in software and
+        // runs ~9M instructions a frame).
+        if self.step_hooks_live() {
         // Tetris parsed-resource RE shim for AsyncFileIO:0 wav streaming.
         // Initiator-B (`0x1801fcc8`) calls AsyncFileIO:0, then immediately
         // writes `[request+4]=1` at `0x1801fd4c` to mark the request in-flight.
@@ -2301,8 +2523,10 @@ impl Eapp {
         // queued owner callback (`0x1801fbfc`) still performs the real callback
         // cascade and byte-count forwarding once control returns.
         if pc == 0x1801_fd50u32
-            && self.is_tetris
-            && tetris_async3_complete()
+            && fliwheel_var("EAPP_ASYNC3_COMPLETE")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false)
+            && (self.metadata.title == "66666")
         {
             let mode = self.cpu.mode();
             let req = self.cpu.reg_get(mode, 4);
@@ -2341,9 +2565,9 @@ impl Eapp {
         // completion request/owner that reaches the game's callback trampoline
         // at 0x1802fcc4 before the known null-owner fatal at 0x1802fd00.
         // Disabled by default; enable with EAPP_TEXAS_TRACE=1.
-        if self.is_holdem
-            && (pc == 0x1802_fcc4u32 || pc == 0x1802_fcf0u32 || pc == 0x1802_fd00u32)
-            && std::env::var_os("EAPP_TEXAS_TRACE").is_some()
+        if (pc == 0x1802_fcc4u32 || pc == 0x1802_fcf0u32 || pc == 0x1802_fd00u32)
+            && self.metadata.title == "33333"
+            && env_os("EAPP_TEXAS_TRACE").is_some()
         {
             let mode = self.cpu.mode();
             let r0 = self.cpu.reg_get(mode, 0);
@@ -2454,21 +2678,27 @@ impl Eapp {
             );
         }
 
+        if self.pc_hooks.0 {
+            self.count_guest_pc(pc);
+        }
+        self.control_trace_pc(pc);
         self.observe_audio_guest_pc(pc);
-        self.maybe_trace_string_path(pc);
+        if self.pc_hooks.1 {
+            self.maybe_trace_string_path(pc);
+        }
         self.maybe_trace_guest_pc(pc);
 
         self.maybe_patch_guest_state(pc);
+        }
 
         let mut mem = MemoryAdapter::new(&mut self.bus);
         self.cpu.step(&mut mem);
-        if self.cpu.swi_semihosting {
-            self.cpu.swi_semihosting = false;
-            let pc = self.cpu.reg_get(self.cpu.mode(), reg::PC).wrapping_sub(4);
-            self.handle_guest_svc_dispatch(pc);
-            return Ok(());
+        let fault = mem.exception.take();
+        if self.cpu.semihost {
+            self.cpu.semihost = false;
+            self.handle_guest_svc(pc);
         }
-        if let Some((access, e)) = mem.exception.take() {
+        if let Some((access, e)) = fault {
             let pc = self.cpu.reg_get(self.cpu.mode(), reg::PC);
             warn!(target: "EAPP", "recent pc trace: {}", self.format_recent_pcs());
             let mode = self.cpu.mode();
@@ -2591,6 +2821,10 @@ impl Eapp {
 
     fn handle_import(&mut self, import_idx: usize) -> FatalMemResult<()> {
         let import = self.imports[import_idx].clone();
+        // File activity, so a game that has asked to quit is let finish saving.
+        if import.module.contains("File") || &*import.module == "Filesytem" {
+            self.last_io_frame = self.frame_counter;
+        }
         let pc = self.cpu.reg_get(self.cpu.mode(), reg::PC);
         self.record_pc(pc);
         let lr = self.cpu.reg_get(self.cpu.mode(), reg::LR);
@@ -2622,7 +2856,7 @@ impl Eapp {
             );
         }
 
-        if !std::mem::replace(&mut self.logged_imports[import_idx], true) {
+        if !std::mem::replace(&mut self.reported_imports[import_idx], true) {
             info!(
                 target: "EAPP_IMPORT",
                 "{}:{} pc={:#010x} lr={:#010x} r0={:#010x} r1={:#010x} r2={:#010x} r3={:#010x}",
@@ -2652,11 +2886,33 @@ impl Eapp {
             self.trace_file_import(&import.module, import.ordinal, pc, lr, args);
         }
 
-        let ret = match &*import.module {
+        let nano = if self.nano_abi {
+            let served = self.handle_nano_import(&import.module, import.ordinal, pc, lr, args);
+            if served.is_none()
+                && self
+                    .logged_imports
+                    .insert((format!("nano-unmapped {}", import.module), import.ordinal))
+            {
+                warn!(
+                    target: "EAPP_IMPORT",
+                    "nano {}:{} has no equivalent yet; answering 0 (lr={:#010x} r0={:#x} r1={:#x} r2={:#x})",
+                    import.module,
+                    import.ordinal,
+                    lr,
+                    args[0],
+                    args[1],
+                    args[2]
+                );
+            }
+            Some(served.unwrap_or(0))
+        } else {
+            None
+        };
+        let ret = if let Some(ret) = nano { ret } else { match &*import.module {
             "OpenGLES" => self.handle_open_gl_import(import.ordinal, args),
             "InputEvents" => self.handle_input_events_import(import.ordinal, args),
             "Settings" => self.handle_settings_import(import.ordinal, args),
-            "Metadata" => 0,
+            "Metadata" => self.handle_metadata_import(import.ordinal, args),
             "miscTBD" => self.handle_misc_import(import.ordinal, args),
             "Audio" => self.handle_audio_import(import.ordinal, pc, lr, args),
             "AsyncFileIO" => self.handle_async_file_io_import(import.ordinal, args),
@@ -2666,9 +2922,9 @@ impl Eapp {
                 self.fill_framebuffer(HLE_WARN_FRAMEBUFFER);
                 0
             }
-        };
+        } };
 
-        if &*import.module == "OpenGLES" {
+        if &*import.module == "OpenGLES" && !self.nano_abi {
             self.capture_open_gl_import(import.ordinal, pc, lr, args, ret);
         }
 
@@ -2701,11 +2957,121 @@ impl Eapp {
         }
 
         self.cpu.reg_set(self.cpu.mode(), 0, ret);
-        self.cpu.reg_set(self.cpu.mode(), reg::PC, lr & !1);
+        self.jump_interworking(lr);
         Ok(())
     }
 
+    /// Continue at `target` as `bx` would: bit 0 selects Thumb. The nano
+    /// builds are compiled with ARM/Thumb interworking (a Thumb caller's
+    /// `lr` has bit 0 set); a frame or callback entered with the T bit left
+    /// over from Thumb code decodes ARM code as Thumb and runs off into zero.
+    fn jump_interworking(&mut self, target: u32) {
+        let mode = self.cpu.mode();
+        let cpsr = self.cpu.reg_get(mode, reg::CPSR);
+        let cpsr = if target & 1 != 0 { cpsr | (1 << 5) } else { cpsr & !(1 << 5) };
+        self.cpu.reg_set(mode, reg::CPSR, cpsr);
+        self.cpu.reg_set(mode, reg::PC, target & !1);
+    }
+
+    fn retail_gl_default(&self) -> bool {
+        // The live-GL inference path carries title-specific tuning for these
+        // three; every other title, including any FairPlay title fliwheel has
+        // never seen, gets the API-faithful renderer. Tetris draws its text
+        // through placeholder-UV text materials, Vortex has long-play evidence
+        // on live GL, and PAC-MAN renders identically either way. Texas
+        // Hold'em, Zuma, Bejeweled, Ms. PAC-MAN and Cubis 2 moved to the
+        // retail renderer on 2026-12-08: live GL drew their text and tutorial
+        // panels upside down and left out background layers, and the game
+        // state follows the same trajectory under both.
+        !matches!(self.metadata.title.as_str(), "AAAAA" | "12345")
+    }
+
+    #[allow(dead_code)]
+    fn retail_gl_measured(&self) -> bool {
+        // Titles whose live-GL inference is measurably wrong and which the
+        // API-faithful renderer draws correctly.
+        // Mini Golf: live GL drew the course layer upside down under an
+        // upright HUD, so the golfer stood on a mirrored hole.
+        matches!(
+            self.metadata.title.as_str(),
+            "77777" | "1500C" | "1500E" | "1B200" | "88888"
+                // Equal to live GL on the measured screens, and the API-faithful
+                // path: Sudoku, Royal Solitaire, musika (intro animation only
+                // renders here), SAT Prep and iQuiz.
+                | "50513" | "50514" | "1C300" | "11050" | "11051" | "11052" | "11002"
+        )
+    }
+
+    fn retail_gl_wanted(&self) -> bool {
+        match fliwheel_var("EAPP_GL_MODEL").as_deref() {
+            Ok("retail") => true,
+            Ok("live") => false,
+            _ => self.retail_gl_default(),
+        }
+    }
+
+    /// Publish the retail renderer's framebuffer through the same capture and
+    /// window paths the live-GL renderer uses.
+    fn retail_gl_present(&mut self) {
+        let Some(gl) = self.retail_gl.as_mut() else { return };
+        let fb = gl.framebuffer.clone();
+        let draws = std::mem::take(&mut gl.draws_this_frame);
+        let index = gl.frames_presented;
+        let mut hasher = DefaultHasher::new();
+        fb.hash(&mut hasher);
+        let hash = hasher.finish();
+        {
+            let mut frame = self.render_state.lock().unwrap();
+            for (dst, px) in frame.iter_mut().zip(fb.chunks_exact(3)) {
+                // Opaque ARGB, as the live-GL path writes (Android blits it).
+                *dst = 0xff00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+            }
+        }
+        // Frontends that redraw on a new frame (Android) watch this.
+        self.frame_seq.fetch_add(1, Ordering::Release);
+        if let Some(lg) = self.live_gl.as_mut() {
+            lg.presented_buffer = fb
+                .chunks_exact(3)
+                .map(|p| rasterizer::Rgba8 { r: p[0], g: p[1], b: p[2], a: 255 })
+                .collect();
+            let completed = live_gl::CompletedFrame {
+                index,
+                draw_count: draws,
+                skipped_draws: 0,
+                internal_hash: hash,
+                presented_hash: hash,
+                handle_signature: Vec::new(),
+            };
+            self.capture_startup_completed_frame(&completed);
+        }
+    }
+
     fn handle_open_gl_import(&mut self, ordinal: u32, args: [u32; 4]) -> u32 {
+        if self.retail_gl.is_none() && self.retail_gl_wanted() {
+            let mut gl = retail_gl::RetailGl::new();
+            // Cubis 2 tints its grey cube texture with the colour register (a
+            // yellow, orange, pink or green cube is the same texture and a
+            // different register), so the register must modulate there. LOST
+            // and the Sims set the register to unrelated values, so the
+            // default ignores it.
+            if self.metadata.title == "99999" || self.metadata.title.starts_with("fp-cubis2_") {
+                gl.no_modulate = false;
+            }
+            self.retail_gl = Some(gl);
+            info!(target: "EAPP_GL", "retail GL model active for {}", self.metadata.title);
+        }
+        if self.retail_gl.is_some() {
+            let sp = self.cpu.reg_get(self.cpu.mode(), reg::SP);
+            let ret = {
+                let gl = self.retail_gl.as_mut().unwrap();
+                let mut mem = retail_gl::GuestMem(&mut self.bus);
+                gl.call(&mut mem, ordinal, args, sp)
+            };
+            if ordinal == 157 {
+                self.retail_gl_present();
+            }
+            return ret.unwrap_or(0);
+        }
         // Decode likely present/swap surface handles for diagnostic purposes.
         // Observed once-per-frame ordinals: 157, 158, 165. The handle in r0
         // (e.g. 0x0003f001) is logged with any guest memory it might point at.
@@ -7237,7 +7603,17 @@ impl Eapp {
                 if matches!(self.metadata.title.as_str(), "1B200" | "12345") {
                     self.alloc_game_heap(len)
                 } else {
-                    self.alloc_zeroed(len)
+                    let ptr = self.alloc_zeroed(len);
+                    // RetailOS puts a block header in front of every
+                    // allocation, so two blocks never touch. The Gameloft
+                    // engine (Asphalt 4, Real Soccer 2009) requests its
+                    // arenas one by one and coalesces free blocks by
+                    // address: arenas that touch merge into a block that
+                    // spans two of them and the free lists are overwritten.
+                    if ptr != 0 {
+                        self.next_alloc = self.next_alloc.saturating_add(0x10);
+                    }
+                    ptr
                 }
             }
             9 => {
@@ -7248,20 +7624,15 @@ impl Eapp {
                 // microsecond units, so expose host monotonic microseconds.
                 self.handle_misc9_time_api(args)
             }
-            2 if matches!(
-                self.metadata.title.as_str(),
-                "12345" | "11002" | "11050" | "11051" | "11052"
-            ) =>
-            {
+            2 if self.metadata.title != "1B200" => {
                 // PR #3 binds miscTBD:2 as realloc(old, size). Vortex grows
                 // its localization strings one append at a time; returning
                 // zero leaves every key null and the parser never reaches
-                // the next async asset. Preserve the old prefix and extend
-                // the top allocation in place when possible. The TWA engine
-                // (iQuiz, SAT Prep) grows its strings the same way (string
-                // reserve at 0x1803b5f8): without it "UserTrivia/Packs/" +
-                // pack + "/trivia.txt" kept only the last piece, so every
-                // pack opened a bare "trivia.txt".
+                // the next async asset. iQuiz reformats one string object
+                // per font path, so with realloc answering zero every second
+                // path came out empty and the font chain stalled on its open.
+                // Preserve the old prefix and extend the top allocation in
+                // place when possible. LOST allocates from its own heap.
                 let old = args[0];
                 let want = args[1];
                 let result = match (old, want) {
@@ -7331,6 +7702,10 @@ impl Eapp {
                 ret
             }
             12 => self.handle_misc12_local_time(args),
+            14 => self.handle_resolve_stream_name(args),
+            // Battery level, 0..=20 (Spore `0x18004a10` polls it once a
+            // second, clamps to 20 and draws the gauge); report it full.
+            13 => 20,
             _ => 0,
         }
     }
@@ -7396,13 +7771,29 @@ impl Eapp {
                     }
                     _ => Self::input_state_bits(&state),
                 };
+                // Touch from the desktop/web frontends (control channel or
+                // `wheel_touch()`); the Android bridge reports through
+                // `state.wheel_touch` instead.
+                let frontend_touch = self
+                    .control
+                    .as_ref()
+                    .and_then(|c| c.touch)
+                    .filter(|(_, until)| *until >= self.frame_counter)
+                    .map(|(raw, _)| raw)
+                    .or_else(|| {
+                        // A frontend's finger counts until 150 ms after its last report.
+                        let t = *self.live_touch.lock().unwrap();
+                        t.filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(150)).map(|(p, _)| p)
+                    });
                 let wheel_bits = if self.metadata.title == "1B200" {
                     if let Some(bits) = self.lost_touch_bits(&state) {
                         bits
+                    } else if let Some(angle) = frontend_touch {
+                        (1 << 30) | angle as u32
                     } else {
                         self.lost_wheel_poll_bits(state.wheel_delta)
                     }
-                } else if let Some(angle) = state.wheel_touch {
+                } else if let Some(angle) = state.wheel_touch.or(frontend_touch) {
                     if self.bejeweled_tap_bits(&state) != 0 {
                         // A side button's tap (Bejeweled) goes in its own
                         // packet: the two angles cannot share one.
@@ -7589,6 +7980,173 @@ impl Eapp {
         }
     }
 
+    /// Serve the agent-native control channel on `addr` (e.g.
+    /// `127.0.0.1:7777`). Commands are applied at guest frame boundaries.
+    /// With `lockstep`, the guest advances only while a `wait` is pending.
+    pub fn enable_control(&mut self, addr: &str, lockstep: bool) -> std::io::Result<()> {
+        let rx = control::spawn(addr)?;
+        self.control = Some(control::ControlState::new(rx, lockstep));
+        info!(target: "EAPP", "control channel listening on {}", addr);
+        Ok(())
+    }
+
+    /// Pace guest frames to `fps` (headed play); `None` or 0 runs unthrottled.
+    pub fn set_frame_rate(&mut self, fps: Option<f64>) {
+        self.frame_period = fps
+            .filter(|f| *f > 0.0)
+            .map(|f| std::time::Duration::from_secs_f64(1.0 / f));
+    }
+
+    fn pace_frame(&mut self) {
+        let Some(period) = self.frame_period else { return };
+        if let Some(last) = self.last_frame_at {
+            let elapsed = last.elapsed();
+            if elapsed < period {
+                std::thread::sleep(period - elapsed);
+            }
+        }
+        self.last_frame_at = Some(Instant::now());
+    }
+
+    /// Drain control requests and answer frame waiters. Runs once per guest
+    /// frame, after the frame vector returns.
+    fn poll_control(&mut self) {
+        let Some(ctl) = self.control.as_mut() else { return };
+        let frame = self.frame_counter;
+        let mut requests = Vec::new();
+        while let Ok(req) = ctl.rx.try_recv() {
+            requests.push(req);
+        }
+        ctl.holds.retain(|(_, until)| *until >= frame);
+        ctl.wheel.retain(|(_, until)| *until >= frame);
+        let mut still = Vec::new();
+        for (target, reply) in ctl.waiters.drain(..) {
+            if frame >= target {
+                let _ = reply.send(format!("frame {}", frame));
+            } else {
+                still.push((target, reply));
+            }
+        }
+        ctl.waiters = still;
+        for req in requests {
+            self.handle_control_request(req);
+        }
+        // Lockstep: with no `wait` pending the guest does not advance, so an
+        // agent can look, think and act without the game running on.
+        loop {
+            let Some(ctl) = self.control.as_mut() else { return };
+            if !ctl.lockstep || !ctl.waiters.is_empty() || self.halted {
+                return;
+            }
+            match ctl.rx.recv() {
+                Ok(req) => self.handle_control_request(req),
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn handle_control_request(&mut self, req: control::ControlRequest) {
+        let frame = self.frame_counter;
+        {
+            let reply = match req.cmd {
+                control::ControlCmd::Frame => format!("frame {}", frame),
+                control::ControlCmd::Press { key, frames } => {
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.holds.push((key, frame + frames));
+                    format!("ok frame {} until {}", frame, frame + frames)
+                }
+                control::ControlCmd::Wheel { delta, frames } => {
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.wheel.push((delta, frame + frames));
+                    format!("ok frame {} until {}", frame, frame + frames)
+                }
+                control::ControlCmd::Touch { position, frames } => {
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.touch = Some((position, frame + frames));
+                    format!("ok frame {} until {}", frame, frame + frames)
+                }
+                control::ControlCmd::Wait { frames } => {
+                    if frames == 0 {
+                        let _ = req.reply.send(format!("frame {}", frame));
+                        return;
+                    }
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.waiters.push((frame + frames, req.reply));
+                    return;
+                }
+                control::ControlCmd::Shot { path } => {
+                    let pixels = self.render_state.lock().unwrap().clone();
+                    let bytes = if path.to_ascii_lowercase().ends_with(".ppm") {
+                        let mut out = format!("P6\n320 240\n255\n").into_bytes();
+                        for p in pixels.iter().take(320 * 240) {
+                            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+                        }
+                        out
+                    } else {
+                        control::encode_png(&pixels, 320, 240)
+                    };
+                    match fs::write(&path, bytes) {
+                        Ok(()) => format!("ok frame {} {}", frame, path),
+                        Err(e) => format!("error {}", e),
+                    }
+                }
+                control::ControlCmd::Release => {
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.holds.clear();
+                    ctl.wheel.clear();
+                    format!("ok frame {}", frame)
+                }
+                control::ControlCmd::Quit => {
+                    self.halted = true;
+                    format!("ok frame {}", frame)
+                }
+                control::ControlCmd::Peek { addr, len } => match self.read_guest_bytes(addr, len as usize) {
+                    Some(b) => {
+                        let hex: Vec<String> = b
+                            .chunks(16)
+                            .enumerate()
+                            .map(|(i, c)| {
+                                let h: Vec<String> = c.iter().map(|x| format!("{:02x}", x)).collect();
+                                format!("{:08x} {}", addr as usize + i * 16, h.join(" "))
+                            })
+                            .collect();
+                        format!("ok frame {} | {}", frame, hex.join(" | "))
+                    }
+                    None => format!("error unmapped {:#010x}", addr),
+                },
+                control::ControlCmd::Trace { addr, count } => {
+                    let ctl = self.control.as_mut().unwrap();
+                    ctl.traces.retain(|(a, _)| *a != addr);
+                    if count > 0 {
+                        ctl.traces.push((addr, count));
+                    }
+                    format!("ok frame {} tracing {:#010x} x{}", frame, addr, count)
+                }
+            };
+            let _ = req.reply.send(reply);
+        }
+    }
+
+    fn apply_control_input(&self, state: &mut EappInputState, apply_wheel: bool) {
+        let Some(ctl) = self.control.as_ref() else { return };
+        for (key, _) in &ctl.holds {
+            match key.as_str() {
+                "action" | "select" => state.action = true,
+                "menu" => state.menu = true,
+                "up" => state.up = true,
+                "down" | "play" => state.down = true,
+                "left" | "prev" => state.left = true,
+                "right" | "next" => state.right = true,
+                _ => {}
+            }
+        }
+        if apply_wheel {
+            for (delta, _) in &ctl.wheel {
+                state.wheel_delta += delta;
+            }
+        }
+    }
+
     fn effective_input_state(&mut self) -> EappInputState {
         let mut live_state = self.input_state.lock().unwrap();
         let mut state = live_state.clone();
@@ -7602,6 +8160,7 @@ impl Eapp {
             self.input_script_wheel_frame = Some(self.frame_counter);
         }
         self.apply_env_input_script(&mut state, apply_script_wheel);
+        self.apply_control_input(&mut state, apply_script_wheel);
         state
     }
 
@@ -8082,8 +8641,398 @@ impl Eapp {
         }
     }
 
+    /// The control channel's `trace ADDR [N]`: log r0..r12, sp and lr when
+    /// the guest reaches a traced PC.
+    fn control_trace_pc(&mut self, pc: u32) {
+        let Some(ctl) = self.control.as_mut() else { return };
+        if ctl.traces.is_empty() {
+            return;
+        }
+        let Some(slot) = ctl.traces.iter_mut().find(|(a, _)| *a == pc) else { return };
+        slot.1 -= 1;
+        ctl.traces.retain(|(_, n)| *n > 0);
+        let mode = self.cpu.mode();
+        let r: Vec<String> = (0..16u8).map(|i| format!("{:08x}", self.cpu.reg_get(mode, i))).collect();
+        let mem: Vec<String> = (0..4u8)
+            .map(|i| {
+                let a = self.cpu.reg_get(mode, i);
+                let b = self.read_guest_bytes(a, 16).unwrap_or_default();
+                format!("[r{}] {:02x?}", i, b)
+            })
+            .collect();
+        warn!(
+            target: "EAPP",
+            "TRACE pc={:#010x} frame={} r0-r15={} {}",
+            pc,
+            self.frame_counter,
+            r.join(" "),
+            mem.join(" ")
+        );
+    }
+
+    /// `FLIWHEEL_PC_HIST=PREFIX`: count executed guest PCs and write the
+    /// counts of every 150-frame window to `PREFIX_<frame>.txt`.
+    fn count_guest_pc(&mut self, pc: u32) {
+        thread_local! {
+            static HIST: std::cell::RefCell<(Option<String>, HashMap<u32, u64>, u64)> =
+                std::cell::RefCell::new((std::env::var("FLIWHEEL_PC_HIST").ok(), HashMap::new(), 0));
+        }
+        let frame = self.frame_counter;
+        HIST.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(prefix) = h.0.clone() else { return };
+            *h.1.entry(pc).or_insert(0) += 1;
+            if frame >= h.2 + 150 {
+                let mut v: Vec<(u32, u64)> = h.1.drain().collect();
+                v.sort();
+                let text: String = v.iter().map(|(p, n)| format!("{:08x} {}{}", p, n, "\n")).collect();
+                let _ = std::fs::write(format!("{}_{}.txt", prefix, frame), text);
+                h.2 = frame;
+            }
+        });
+    }
+
+    fn music_library(&mut self) -> &music::MusicLibrary {
+        if self.music.is_none() {
+            let dirs: Vec<PathBuf> = env_os("FLIWHEEL_MUSIC_DIR")
+                .map(|v| std::env::split_paths(&v).collect())
+                .unwrap_or_default();
+            let lib = music::MusicLibrary::load(&dirs, &self.metadata.bundle_dir);
+            info!(target: "EAPP_AUDIO", "music library: {} tracks", lib.tracks.len());
+            for (i, t) in lib.tracks.iter().enumerate() {
+                info!(
+                    target: "EAPP_AUDIO",
+                    "  track {} {:?} / {:?} / {:?} {} ms",
+                    i,
+                    t.title,
+                    t.artist,
+                    t.album,
+                    t.duration_ms
+                );
+            }
+            self.music = Some(lib);
+        }
+        self.music.as_ref().unwrap()
+    }
+
+    fn track_from_handle(&mut self, handle: u32) -> Option<usize> {
+        let idx = handle.wrapping_sub(TRACK_HANDLE_BASE) as usize;
+        (handle >= TRACK_HANDLE_BASE && idx < self.music_library().tracks.len()).then(|| idx)
+    }
+
+    /// The artist, album or genre names (kind 1, 2, 3) in library order.
+    fn library_names(&mut self, kind: u32) -> Vec<String> {
+        let lib = self.music_library();
+        match kind {
+            1 => lib.distinct(|t| &t.artist),
+            2 => lib.distinct(|t| &t.album),
+            _ => lib.distinct(|t| &t.genre),
+        }
+    }
+
+    /// `(handle, char *buf, int *len)`: copy a NUL-terminated string into
+    /// `buf`, whose capacity `*len` gives, and store its length in `*len`.
+    fn metadata_copy_string(&mut self, text: &str, buf: u32, len_ptr: u32) -> u32 {
+        let cap = if len_ptr != 0 { self.read_guest_u32(len_ptr).unwrap_or(0) as usize } else { 0x100 };
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.truncate(cap.saturating_sub(1).min(0x400));
+        let n = bytes.len() as u32;
+        if buf != 0 && cap > 0 {
+            bytes.push(0);
+            self.write_guest_bytes(buf, &bytes);
+        }
+        if len_ptr != 0 {
+            self.write_guest_u32(len_ptr, n);
+        }
+        0
+    }
+
+    /// The Metadata framework over the synthetic library in `music`, and its
+    /// now-playing playlist. Browse filters are accepted and ignored, so every
+    /// list shows the whole library.
+    fn handle_metadata_import(&mut self, ordinal: u32, args: [u32; 4]) -> u32 {
+        const OUT_OF_RANGE: u32 = 0u32.wrapping_sub(50);
+        let ret = match ordinal {
+            0 => 1,
+            2 => 2,
+            40 => self.library_names(1).len() as u32,
+            41 => self.library_names(2).len() as u32,
+            42 => self.library_names(3).len() as u32,
+            45 => self.music_library().tracks.len() as u32,
+            53 | 54 | 55 => {
+                let kind = match ordinal {
+                    54 => 1,
+                    53 => 2,
+                    _ => 3,
+                };
+                if (args[1] as usize) < self.library_names(kind).len() {
+                    NAME_HANDLE_BASE | (kind << 12) | args[1]
+                } else {
+                    OUT_OF_RANGE
+                }
+            }
+            118 => {
+                let h = args[0].wrapping_sub(NAME_HANDLE_BASE);
+                let (kind, idx) = (h >> 12, (h & 0xfff) as usize);
+                let name = self.library_names(kind).get(idx).cloned().unwrap_or_default();
+                self.metadata_copy_string(&name, args[1], args[2])
+            }
+            58 => {
+                if (args[1] as usize) < self.music_library().tracks.len() {
+                    TRACK_HANDLE_BASE + args[1]
+                } else {
+                    OUT_OF_RANGE
+                }
+            }
+            // Track by persistent ID: the IDs handed out by #64 are index + 1.
+            // The ID is 64-bit, but #64 returns only r0, so the high word the
+            // game passes back in r3 is whatever r1 held; match the low word.
+            59 => {
+                let idx = args[2].wrapping_sub(1) as usize;
+                if idx < self.music_library().tracks.len() {
+                    TRACK_HANDLE_BASE + idx as u32
+                } else {
+                    0
+                }
+            }
+            63 => u32::from(self.track_from_handle(args[0]).is_some()),
+            // 64-bit returns (r0:r1): the persistent ID and the length in
+            // samples. musika times its beat map by elapsed_ms * samples /
+            // duration_ms, so a zero length freezes the song at its start.
+            64 | 149 => {
+                let v = match self.track_from_handle(args[0]) {
+                    Some(i) if ordinal == 64 => i as u64 + 1,
+                    Some(i) => self.music_library().tracks[i].sample_count(),
+                    None => 0,
+                };
+                let mode = self.cpu.mode();
+                self.cpu.reg_set(mode, 1, (v >> 32) as u32);
+                v as u32
+            }
+            // Duration: #84 in seconds (musika rejects songs of 50 or less
+            // with "the song is too short to play"), #85 in milliseconds.
+            84 | 85 => match self.track_from_handle(args[0]) {
+                Some(i) => {
+                    let ms = self.music_library().tracks[i].duration_ms;
+                    if ordinal == 84 {
+                        ms / 1000
+                    } else {
+                        ms
+                    }
+                }
+                None => 0,
+            },
+            65..=69 | 74 => {
+                let text = match self.track_from_handle(args[0]) {
+                    Some(i) => {
+                        let t = &self.music_library().tracks[i];
+                        match ordinal {
+                            65 => t.path.to_string_lossy().into_owned(),
+                            66 => t.title.clone(),
+                            67 => t.album.clone(),
+                            68 => t.artist.clone(),
+                            69 => t.genre.clone(),
+                            _ => String::new(),
+                        }
+                    }
+                    None => String::new(),
+                };
+                self.metadata_copy_string(&text, args[1], args[2])
+            }
+            62 => {
+                if self.metadata_playlist == 0 {
+                    self.metadata_playlist = self.alloc_zeroed(0x90);
+                }
+                self.metadata_playlist
+            }
+            119 => {
+                self.now_playing.clear();
+                self.now_playing_index = None;
+                0
+            }
+            127 => {
+                if let Some(i) = self.track_from_handle(args[1]) {
+                    self.now_playing.push(NowPlaying::Track(i));
+                }
+                0
+            }
+            // The track at a now-playing index; streams are not tracks.
+            133 => match self.now_playing.get(args[1] as usize) {
+                Some(NowPlaying::Track(i)) => TRACK_HANDLE_BASE + *i as u32,
+                _ => 0,
+            },
+            125 => self.now_playing_index.map_or(u32::MAX, |i| i as u32),
+            134 => self.now_playing.len() as u32,
+            _ => 0,
+        };
+        if env_os("FLIWHEEL_METADATA_TRACE").is_some() {
+            info!(
+                target: "EAPP_AUDIO",
+                "Metadata:{} r0={:#x} r1={:#x} r2={:#x} r3={:#x} lr={:#010x} -> {:#x}",
+                ordinal,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                self.cpu.reg_get(self.cpu.mode(), 14),
+                ret
+            );
+        }
+        ret
+    }
+
+    /// `miscTBD:14(_, out, &len, name)`: resolve a bundle name into a path
+    /// record (two header words, then the string at +8).
+    fn handle_resolve_stream_name(&mut self, args: [u32; 4]) -> u32 {
+        let (out, name_ptr) = (args[1], args[3]);
+        let Some(name) = self.try_read_c_string(name_ptr, 96) else { return 0 };
+        if out != 0 {
+            let mut rec = Vec::with_capacity(name.len() + 9);
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&8u32.to_le_bytes());
+            rec.extend_from_slice(name.as_bytes());
+            rec.push(0);
+            self.write_guest_bytes(out, &rec);
+        }
+        self.pending_stream_name = Some(name);
+        0
+    }
+
+    /// Length in milliseconds of a now-playing entry, when it is a library track.
+    fn now_playing_duration_ms(&mut self, idx: usize) -> Option<u32> {
+        match self.now_playing.get(idx)?.clone() {
+            NowPlaying::Track(i) => self.music_library().tracks.get(i).map(|t| t.duration_ms),
+            NowPlaying::Stream(name) => {
+                // A bundled stream ends with its file (Chess and Backgammon
+                // waits on its splash jingle before the menu).
+                let path = self.resolve_bundle_path(&name)?;
+                music::file_duration_ms(&path)
+            }
+        }
+    }
+
+    fn now_playing_path(&mut self, idx: usize) -> Option<PathBuf> {
+        match self.now_playing.get(idx)?.clone() {
+            NowPlaying::Stream(name) => self.resolve_bundle_path(&name),
+            NowPlaying::Track(i) => self.music_library().tracks.get(i).map(|t| t.path.clone()),
+        }
+    }
+
+    /// The music player: `Audio:40` registers a stream, `#43` plays a
+    /// now-playing entry, `#45` stops, `#46` toggles pause, `#47`/`#56`
+    /// report the state and `#48` sets repeat.
+    fn handle_audio_stream_import(&mut self, ordinal: u32, args: [u32; 4]) -> Option<u32> {
+        match ordinal {
+            40 => {
+                let name = self.pending_stream_name.take().unwrap_or_default();
+                info!(target: "EAPP_AUDIO", "audio stream {} = {:?}", self.now_playing.len(), name);
+                self.now_playing.push(NowPlaying::Stream(name));
+                Some(self.now_playing.len() as u32 - 1)
+            }
+            41 => {
+                // Remove now-playing entry `i`. Bubble Bash trims the list
+                // back to its own streams with `while (Metadata:134 > keep)
+                // Audio:41(keep)` (`0x18004424`); with the entry left in
+                // place the count never falls and the frame never ends.
+                let idx = args[0] as usize;
+                if idx < self.now_playing.len() {
+                    self.now_playing.remove(idx);
+                    match self.now_playing_index {
+                        Some(i) if i == idx => {
+                            if self.player_state != 0 {
+                                self.queue_audio_event(AUDIO_EVENT_MUSIC_STOP, 0, None);
+                            }
+                            self.player_state = 0;
+                            self.now_playing_index = None;
+                        }
+                        Some(i) if i > idx => self.now_playing_index = Some(i - 1),
+                        _ => {}
+                    }
+                }
+                Some(0)
+            }
+            43 => {
+                let idx = args[0] as usize;
+                if idx < self.now_playing.len() {
+                    let path = self.now_playing_path(idx);
+                    info!(target: "EAPP_AUDIO", "audio play {} = {:?}", idx, path);
+                    self.now_playing_index = Some(idx);
+                    self.player_state = 1;
+                    self.player_started_frame = self.frame_counter;
+                    self.player_paused_at = None;
+                    // The song ends when its audio does; a repeat mode keeps
+                    // the entry looping forever. Frames run at 30 per second.
+                    self.player_end_frame = if self.player_repeat == 0 {
+                        self.now_playing_duration_ms(idx)
+                            .map(|ms| self.frame_counter + ms as u64 * 30 / 1000)
+                    } else {
+                        None
+                    };
+                    self.queue_audio_event(AUDIO_EVENT_MUSIC, self.player_repeat, path);
+                }
+                Some(0)
+            }
+            45 => {
+                if self.player_state != 0 {
+                    self.queue_audio_event(AUDIO_EVENT_MUSIC_STOP, 0, None);
+                }
+                self.player_state = 0;
+                Some(0)
+            }
+            46 => {
+                self.player_state = match self.player_state {
+                    1 => 2,
+                    2 => 1,
+                    s => s,
+                };
+                // Time spent paused does not count against the song.
+                match (self.player_state, self.player_paused_at.take()) {
+                    (2, _) => self.player_paused_at = Some(self.frame_counter),
+                    (1, Some(at)) => {
+                        let gap = self.frame_counter.saturating_sub(at);
+                        self.player_end_frame = self.player_end_frame.map(|e| e + gap);
+                    }
+                    _ => {}
+                }
+                if self.player_state != 0 {
+                    self.queue_audio_event(AUDIO_EVENT_MUSIC_PAUSE, u32::from(self.player_state == 2), None);
+                }
+                Some(0)
+            }
+            47 | 56 => {
+                if self.player_state == 1 && self.player_end_frame.is_some_and(|e| self.frame_counter >= e) {
+                    info!(target: "EAPP_AUDIO", "song finished at frame {}", self.frame_counter);
+                    self.player_state = 0;
+                    self.player_end_frame = None;
+                }
+                Some(self.player_state)
+            }
+            // Repeat mode, masked to a byte; above 2 is rejected downstream.
+            48 => {
+                self.player_repeat = (args[0] & 0xff).min(2);
+                // Repeat turned off after play started (Chess and Backgammon
+                // plays its splash jingle, then sets repeat off, then waits
+                // for the player to stop): the song now ends with its audio.
+                if self.player_repeat == 0 {
+                    if let (1, None, Some(idx)) = (self.player_state, self.player_end_frame, self.now_playing_index) {
+                        self.player_end_frame = self
+                            .now_playing_duration_ms(idx)
+                            .map(|ms| self.player_started_frame + ms as u64 * 30 / 1000);
+                    }
+                } else {
+                    self.player_end_frame = None;
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
     fn handle_audio_import(&mut self, ordinal: u32, pc: u32, lr: u32, args: [u32; 4]) -> u32 {
         self.trace_audio_call(ordinal, pc, lr, args);
+        if let Some(ret) = self.handle_audio_stream_import(ordinal, args) {
+            return ret;
+        }
 
         // Audio:52 (r0=rserver base) and Audio:51 (r0=prev_ret, r3=shared_ptr)
         // are part of Lost's render-server init. The game divides:
@@ -8124,6 +9073,9 @@ impl Eapp {
                     _ => 3,
                 };
                 self.audio_fields.insert((args[0], 0x3d), state);
+                if ordinal == 5 && !self.has_title_sfx_path() {
+                    self.queue_audio_event(AUDIO_EVENT_VOICE_STOP, args[0], None);
+                }
                 0
             }
             8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 20 => {
@@ -8191,7 +9143,7 @@ impl Eapp {
                     source.host_path = self.holdem_sfx_paths.get(args[2] as usize).cloned();
                     if let (Some(host_path), true) = (
                         source.host_path.as_ref(),
-                        std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some(),
+                        env_os("EAPP_AUDIO_EVENT_TRACE").is_some(),
                     ) {
                         info!(
                             target: "EAPP_AUDIO",
@@ -8223,7 +9175,7 @@ impl Eapp {
                             .remove(position)
                             .expect("audio Ms. PAC-MAN pending path position");
                         source.host_path = Some(host_path.clone());
-                        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+                        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
                             let resource_index = source.table_base;
                             info!(
                                 target: "EAPP_AUDIO",
@@ -8283,7 +9235,7 @@ impl Eapp {
                     (self.audio_handles.get_mut(&args[0]), host_path)
                 {
                     source.host_path = Some(host_path.clone());
-                    if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+                    if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
                         info!(
                             target: "EAPP_AUDIO",
                             "AudioSourceMap Vortex handle={:#010x} bank={} path={}",
@@ -8330,6 +9282,11 @@ impl Eapp {
                             );
                         }
                     }
+                } else if !self.has_title_sfx_path() {
+                    // Generic titles: `#2(source, ...)` plays the samples the
+                    // source was given with `#7` (Peggle `#2(25, 1, 0x3fff)`).
+                    // `#17(source, 1)` only marks a source ready at load.
+                    self.play_generic_pcm_voice(args[0]);
                 }
                 0
             }
@@ -8522,8 +9479,8 @@ impl Eapp {
     /// service does not own.
     fn handle_retail_async_file_io(&mut self, ordinal: u32, args: [u32; 4]) -> Option<u32> {
         let result = match ordinal {
-            0 => self.retail_open(args[0], args[1], args[3]),
-            3 => self.retail_open(args[0], args[1], args[2]),
+            0 => self.sims_retail_open(args[0], args[1], args[3]),
+            3 => self.sims_retail_open(args[0], args[1], args[2]),
             2 => self.retail_transfer(args[0]),
             1 | 4 => {
                 let req = if ordinal == 1 { args[0] } else { args[2] };
@@ -8536,7 +9493,7 @@ impl Eapp {
         Some(result)
     }
 
-    fn retail_open(&mut self, mode: u32, path_ptr: u32, req: u32) -> u32 {
+    fn sims_retail_open(&mut self, mode: u32, path_ptr: u32, req: u32) -> u32 {
         let path = self.try_read_c_string(path_ptr, 256).unwrap_or_default();
         let object = self.read_guest_u32(req.wrapping_add(0x08)).unwrap_or(0);
         let buf = self.read_guest_u32(req.wrapping_add(0x14)).unwrap_or(0);
@@ -8654,7 +9611,12 @@ impl Eapp {
     }
 
     fn handle_async_file_io_import(&mut self, ordinal: u32, args: [u32; 4]) -> u32 {
-        if self.is_sims_engine() {
+        if self.retail_async_enabled() {
+            if let Some(ret) = self.handle_retail_async_import(ordinal, args) {
+                return ret;
+            }
+        }
+        if self.is_sims_engine() && !self.retail_async_enabled() {
             if let Some(result) = self.handle_retail_async_file_io(ordinal, args) {
                 return result;
             }
@@ -8771,7 +9733,7 @@ impl Eapp {
             let texas_complete = is_texas
                 && env_bool_or_default("EAPP_TEXAS_ASYNC1_COMPLETE", true);
             let sudoku_complete = is_sudoku
-                && std::env::var("EAPP_SUDOKU_ASYNC1_COMPLETE")
+                && env_var("EAPP_SUDOKU_ASYNC1_COMPLETE")
                     .map(|v| v == "1" || v == "true")
                     .unwrap_or(false);
             let royal_complete = is_royal
@@ -8900,11 +9862,11 @@ impl Eapp {
                 );
             }
             if sudoku_complete && owner != 0 && owner_internal_cb != 0 {
-                let status = std::env::var("EAPP_SUDOKU_ASYNC1_STATUS")
+                let status = env_var("EAPP_SUDOKU_ASYNC1_STATUS")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
-                let byte_count = std::env::var("EAPP_SUDOKU_ASYNC1_BYTES")
+                let byte_count = env_var("EAPP_SUDOKU_ASYNC1_BYTES")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
@@ -9024,11 +9986,11 @@ impl Eapp {
                 // request object, transitions request+4, and forwards
                 // (request, status, byte-count, context) to Hold'em's
                 // 0x180054fc callback.
-                let status = std::env::var("EAPP_TEXAS_ASYNC1_STATUS")
+                let status = env_var("EAPP_TEXAS_ASYNC1_STATUS")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
-                let byte_count = std::env::var("EAPP_TEXAS_ASYNC1_BYTES")
+                let byte_count = env_var("EAPP_TEXAS_ASYNC1_BYTES")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
@@ -9088,7 +10050,7 @@ impl Eapp {
             let texas_complete = is_texas
                 && env_bool_or_default("EAPP_TEXAS_ASYNC2_COMPLETE", true);
             let sudoku_complete = is_sudoku
-                && std::env::var("EAPP_SUDOKU_ASYNC2_COMPLETE")
+                && env_var("EAPP_SUDOKU_ASYNC2_COMPLETE")
                     .map(|v| v == "1" || v == "true")
                     .unwrap_or(false);
             let royal_complete = is_royal
@@ -9660,7 +10622,7 @@ impl Eapp {
                 let texas_complete = is_texas
                     && env_bool_or_default("EAPP_TEXAS_ASYNC0_COMPLETE", true);
                 let sudoku_complete = is_sudoku
-                    && std::env::var("EAPP_SUDOKU_ASYNC0_COMPLETE")
+                    && env_var("EAPP_SUDOKU_ASYNC0_COMPLETE")
                         .map(|v| v == "1" || v == "true")
                         .unwrap_or(false);
                 let royal_complete = is_royal
@@ -9957,7 +10919,7 @@ impl Eapp {
                         let texas_missing_save = self.save_store.owns(&host_path)
                             && self.save_store.read(&host_path).map_or(true, |d| d.is_empty());
                         let status = if texas_complete && texas_missing_save {
-                            std::env::var("EAPP_TEXAS_ASYNC0_STATUS")
+                            env_var("EAPP_TEXAS_ASYNC0_STATUS")
                                 .ok()
                                 .and_then(|v| v.parse::<u32>().ok())
                                 .unwrap_or(1)
@@ -10194,7 +11156,7 @@ impl Eapp {
                                 let tetris_complete = is_tetris
                                     && tetris_async3_complete();
                                 let texas_complete = is_texas
-                                    && std::env::var("EAPP_TEXAS_ASYNC3_COMPLETE")
+                                    && env_var("EAPP_TEXAS_ASYNC3_COMPLETE")
                                         .map(|v| v == "1" || v == "true")
                                         .unwrap_or(false);
                                 // PopCap's resource table derives the final
@@ -10242,7 +11204,7 @@ impl Eapp {
                                         .map_or(false, |name| name == "rserver.bin");
                                 if complete {
                                     let status = if texas_complete {
-                                        std::env::var("EAPP_TEXAS_ASYNC3_STATUS")
+                                        env_var("EAPP_TEXAS_ASYNC3_STATUS")
                                             .ok()
                                             .and_then(|v| v.parse::<u32>().ok())
                                             .unwrap_or(0)
@@ -10572,15 +11534,33 @@ impl Eapp {
         if out == 0 {
             return 0;
         }
-        let now = Local::now();
-        let fields = [
-            now.second() as u32,
-            now.minute() as u32,
-            now.hour() as u32,
-            now.day() as u32,
-            now.month0() as u32,
-            (now.year() - 1900) as u32,
-        ];
+        // Converting to local time asks the OS for the time zone, which is
+        // slow on Windows; games with an on-screen clock (Spore) ask many
+        // times a frame, so convert once per wall-clock second.
+        thread_local! {
+            static CACHE: std::cell::Cell<(u64, [u32; 6])> = std::cell::Cell::new((u64::MAX, [0; 6]));
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fields = CACHE.with(|c| {
+            let (at, fields) = c.get();
+            if at == secs {
+                return fields;
+            }
+            let now = Local::now();
+            let fields = [
+                now.second() as u32,
+                now.minute() as u32,
+                now.hour() as u32,
+                now.day() as u32,
+                now.month0() as u32,
+                (now.year() - 1900) as u32,
+            ];
+            c.set((secs, fields));
+            fields
+        });
         for (idx, val) in fields.iter().copied().enumerate() {
             let _ = self.write_guest_u32(out.wrapping_add((idx as u32) * 4), val);
         }
@@ -10600,12 +11580,47 @@ impl Eapp {
         1
     }
 
+    /// Frame-locked guest time: always under lockstep control, and on request
+    /// (`FLIWHEEL_VIRTUAL_CLOCK=1`) for reproducible scripted runs.
+    fn virtual_clock(&self) -> bool {
+        if let Ok(v) = fliwheel_var("VIRTUAL_CLOCK") {
+            return v == "1" || v == "true";
+        }
+        self.control.as_ref().is_some_and(|c| c.lockstep)
+    }
+
     fn handle_misc9_time_api(&mut self, args: [u32; 4]) -> u32 {
         self.misc9_time_diag_count = self.misc9_time_diag_count.wrapping_add(1);
         let before = self.read_guest_u32(args[0]).unwrap_or(0xffff_ffff);
         let host_us = if let Some(step) = self.misc9_fixed_step {
             self.misc9_fixed_clock = self.misc9_fixed_clock.wrapping_add(step);
             self.misc9_fixed_clock as u64
+        } else if self.virtual_clock() {
+            // Guest time advances with guest frames (30 per second), so holds and timers mean
+            // the same thing however fast or slow the host runs. Strictly monotonic within a
+            // frame because titles divide by the delta between two polls.
+            let base = self.frame_counter.saturating_mul(33_333);
+            // A title that spins on the clock inside one frame (Wonder Blocks'
+            // 47 ms frame limiter at 0x18031bd4) is waiting for time the CPU
+            // spends: once a frame has polled many times, each poll also
+            // advances by the instructions run since the last (80 per µs,
+            // the 80 MHz CPU). Ordinary frames poll a few times and keep
+            // pure frame time.
+            let (poll_frame, polls, poll_step) = self.clock_spin;
+            let spin_us = if poll_frame == self.frame_counter {
+                if polls >= 32 {
+                    self.step_counter.saturating_sub(poll_step) / 80
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let polls = if poll_frame == self.frame_counter { polls + 1 } else { 1 };
+            self.clock_spin = (self.frame_counter, polls, self.step_counter);
+            let next = base.max(self.virtual_clock_last + 1 + spin_us);
+            self.virtual_clock_last = next;
+            next
         } else {
             self.host_start.elapsed().as_micros() as u64
         };
@@ -11055,14 +12070,15 @@ impl Eapp {
                     self.drain_watch_log();
                     return;
                 }
+                let r0 = self.cpu.reg_get(self.cpu.mode(), 0);
                 if self.frame_counter == 1 || self.frame_counter % 600 == 0 {
-                    info!(
-                        target: "EAPP",
-                        "frame {} returned r0={:#010x}",
-                        self.frame_counter,
-                        self.cpu.reg_get(self.cpu.mode(), 0)
-                    );
+                    info!(target: "EAPP", "frame {} returned r0={:#010x}", self.frame_counter, r0);
+                } else if r0 != self.last_frame_result {
+                    debug!(target: "EAPP", "frame {} returned r0={:#010x}", self.frame_counter, r0);
                 }
+                self.last_frame_result = r0;
+                self.pace_frame();
+                self.poll_control();
                 self.maybe_log_startup_progress();
                 self.frame_import_counts.fill(0);
                 self.queue_retail_completions();
@@ -11086,7 +12102,11 @@ impl Eapp {
     }
 
     fn queue_next_frame(&mut self) {
-        let frame_context = if self.metadata.title == "1B200" || self.is_sims_engine() {
+        if self.nano_abi {
+            self.nano_prepare_frame();
+        }
+        let legacy_sims = self.is_sims_engine() && !self.retail_async_enabled();
+        let frame_context = if self.metadata.title == "1B200" || legacy_sims {
             // PR #3 measures RetailOS passing one manager object in r0 and
             // its frame context at manager+0x100 in r1 for LOST. Keep the
             // established independent context used by the other titles.
@@ -11110,7 +12130,7 @@ impl Eapp {
             };
             let _ = self.write_guest_bytes(self.app_object, &[reason]);
         }
-        if self.is_sims_engine() {
+        if legacy_sims {
             // The Sims dispatcher at 0x18045744 reads the reason at [r0]:
             // 0 runs the full application init and answers 1 at [r1], 1 runs
             // a frame, and 5 is the suspend/resume path. Like RetailOS, ask
@@ -11123,6 +12143,11 @@ impl Eapp {
                 != 0;
             let _ = self.write_guest_bytes(self.app_object, &[answered as u8]);
         }
+        if self.retail_async_enabled() {
+            // RetailOS stores the completed AsyncFileIO requests at ctx+0x2c
+            // before every frame-vector call (`0x0024dacc`).
+            self.retail_publish_completions(self.app_object);
+        }
         self.cpu.reg_set(self.cpu.mode(), 0, self.app_object);
         self.cpu.reg_set(self.cpu.mode(), 1, frame_context);
         // The direct HLE writes all four EABI arguments before every vector
@@ -11133,8 +12158,7 @@ impl Eapp {
         self.cpu.reg_set(self.cpu.mode(), 3, 0);
         self.cpu
             .reg_set(self.cpu.mode(), reg::LR, BOOTSTRAP_RETURN_PC);
-        self.cpu
-            .reg_set(self.cpu.mode(), reg::PC, self.header.aux_addr);
+        self.jump_interworking(self.header.aux_addr);
     }
 
     fn dispatch_pending_guest_call(&mut self) -> bool {
@@ -11181,7 +12205,7 @@ impl Eapp {
             self.cpu.reg_set(self.cpu.mode(), 3, call.arg3);
             self.cpu
                 .reg_set(self.cpu.mode(), reg::LR, GUEST_CALLBACK_RETURN_PC);
-            self.cpu.reg_set(self.cpu.mode(), reg::PC, call.pc);
+            self.jump_interworking(call.pc);
             return true;
         }
         false
@@ -11388,17 +12412,103 @@ impl Eapp {
         }
     }
 
+    /// Titles whose effects already reach the host through a title-specific
+    /// source contract; the generic PCM voice path stays out of their way.
+    fn has_title_sfx_path(&self) -> bool {
+        self.metadata.title == "12345"
+            || self.metadata.title == "66666"
+            || self.uses_holdem_blob_audio_source_abi()
+            || self.uses_wav_audio_source_abi()
+            || self.uses_pacman_wav_audio_source_abi()
+            || self.uses_mspacman_wav_audio_source_abi()
+    }
+
+    /// A game PCM source (`Audio:0` handle) as described by `#7` buffer and
+    /// length, `#10` rate, `#11` channels and `#12` bits, written out once as
+    /// a WAV at its recorded rate.
+    fn pcm_source_wav(&mut self, voice: u32) -> Option<PathBuf> {
+        let field = |s: &Self, off: u32| s.audio_fields.get(&(voice, off)).copied();
+        let (ptr, len) = (field(self, 0x100)?, field(self, 0x104)?);
+        let rate = field(self, 0x10).filter(|r| (4000..=96_000).contains(r)).unwrap_or(22_050);
+        let channels = field(self, 0x14).filter(|c| (1..=2).contains(c)).unwrap_or(1);
+        let bits = field(self, 0x18).filter(|b| *b == 8 || *b == 16).unwrap_or(16);
+        if ptr == 0 || len == 0 || len > 8 << 20 {
+            return None;
+        }
+        let key = (ptr, len, rate, channels, bits);
+        if let Some((k, p)) = self.pcm_wavs.get(&voice) {
+            if *k == key {
+                return Some(p.clone());
+            }
+        }
+        let data = self.read_guest_bytes(ptr, len as usize)?;
+        let mut hasher = DefaultHasher::new();
+        (rate, channels, bits).hash(&mut hasher);
+        data.hash(&mut hasher);
+        let dir = std::env::temp_dir().join("fliwheel_pcm");
+        let path = dir.join(format!("{:016x}.wav", hasher.finish()));
+        if !path.is_file() {
+            let _ = fs::create_dir_all(&dir);
+            let block = channels * bits / 8;
+            let mut wav = Vec::with_capacity(44 + data.len());
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&(channels as u16).to_le_bytes());
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&(rate * block).to_le_bytes());
+            wav.extend_from_slice(&(block as u16).to_le_bytes());
+            wav.extend_from_slice(&(bits as u16).to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            wav.extend_from_slice(&data);
+            if fs::write(&path, &wav).is_err() {
+                return None;
+            }
+        }
+        self.pcm_wavs.insert(voice, (key, path.clone()));
+        Some(path)
+    }
+
+    /// `Audio:2(source, ...)`: play the source at the pitch (`#15`, a signed
+    /// offset in 1/1024ths of its rate: Peggle raises each peg hit a semitone
+    /// with -471, -439, -406 ...) and volume (`#13`, 0x7fff full) set for it.
+    fn play_generic_pcm_voice(&mut self, voice: u32) {
+        let Some(path) = self.pcm_source_wav(voice) else { return };
+        let field = |s: &Self, off: u32| s.audio_fields.get(&(voice, off)).copied();
+        let pitch = field(self, 0x20).map(|v| v as i32).filter(|v| (-1000..=4096).contains(v)).unwrap_or(0);
+        let rate = (1024 + pitch) as f32 / 1024.0;
+        let volume = field(self, 0x1c).map(|v| v.min(0x7fff)).unwrap_or(0x7fff) as f32 / 32767.0;
+        info!(target: "EAPP_AUDIO", "pcm voice {} rate x{:.3} vol {:.2} -> {}", voice, rate, volume, path.display());
+        self.queue_audio_event_with(AUDIO_EVENT_VOICE, voice, Some(path), rate, volume);
+    }
+
     fn queue_audio_event(
         &mut self,
         resource_type: u32,
         resource_index: u32,
         host_path: Option<PathBuf>,
     ) {
+        self.queue_audio_event_with(resource_type, resource_index, host_path, 1.0, 1.0);
+    }
+
+    fn queue_audio_event_with(
+        &mut self,
+        resource_type: u32,
+        resource_index: u32,
+        host_path: Option<PathBuf>,
+        rate: f32,
+        volume: f32,
+    ) {
         let event = EappAudioEvent {
             frame: self.frame_counter,
             resource_type,
             resource_index,
             host_path: host_path.clone(),
+            rate,
+            volume,
         };
         if let Ok(mut queue) = self.audio_events.lock() {
             // A headless run may never drain the frontend queue. Keep the
@@ -11410,7 +12520,7 @@ impl Eapp {
             }
             queue.push_back(event);
         }
-        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
             info!(
                 target: "EAPP_AUDIO",
                 "AudioEvent frame={} type={} index={} path={}",
@@ -11469,7 +12579,7 @@ impl Eapp {
             .or_insert_with(|| host_path.to_path_buf())
             .as_path()
             == host_path
-            && std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some()
+            && env_os("EAPP_AUDIO_EVENT_TRACE").is_some()
         {
             info!(
                 target: "EAPP_AUDIO",
@@ -11550,7 +12660,7 @@ impl Eapp {
             }
         }
         self.vortex_sfx_paths = paths;
-        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
             info!(
                 target: "EAPP_AUDIO",
                 "Vortex SFX bank extracted chunks={} output={}",
@@ -11625,7 +12735,7 @@ impl Eapp {
             }
         }
         self.holdem_sfx_paths = paths;
-        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
             info!(
                 target: "EAPP_AUDIO",
                 "Hold'em sound blob extracted chunks={} output={}",
@@ -11756,7 +12866,7 @@ impl Eapp {
             return;
         };
         source.host_path = Some(host_path.to_path_buf());
-        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
             info!(
                 target: "EAPP_AUDIO",
                 "AudioSourceMap handle={:#010x} type={} slot={} path={}",
@@ -11784,7 +12894,7 @@ impl Eapp {
             return;
         };
         source.host_path = Some(host_path.to_path_buf());
-        if std::env::var_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
+        if env_os("EAPP_AUDIO_EVENT_TRACE").is_some() {
             info!(
                 target: "EAPP_AUDIO",
                 "AudioSourceMap handle={:#010x} type={} slot={} path={}",
@@ -11838,7 +12948,7 @@ impl Eapp {
             *hit = hit.wrapping_add(1);
             *hit
         };
-        let limit = std::env::var_os("EAPP_STRING_TRACE_LIMIT")
+        let limit = env_os("EAPP_STRING_TRACE_LIMIT")
             .and_then(|v| v.to_string_lossy().parse::<u32>().ok())
             .unwrap_or(24);
         if hit_count > limit {
@@ -12628,6 +13738,50 @@ impl Eapp {
             ));
         }
 
+        // Argument registers that point at text: file names and resource keys
+        // are what a probe on a loader or lookup routine is usually after.
+        for (index, value) in regs.iter().take(4).enumerate() {
+            let text = self
+                .read_guest_bytes(*value, 96)
+                .map(|bytes| {
+                    bytes
+                        .iter()
+                        .take_while(|b| (0x20..0x7f).contains(*b))
+                        .map(|b| *b as char)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if text.len() >= 3 {
+                details.push_str(&format!(" r{}_text={:?}", index, text));
+            }
+        }
+
+        // `FLIWHEEL_EAPP_PC_TRACE_DUMP=5:40,4+c*:20` dumps 0x40 bytes at r5 and
+        // 0x20 bytes at the pointer stored at r4+0xc (all numbers hex).
+        if let Ok(spec) = fliwheel_var("EAPP_PC_TRACE_DUMP") {
+            let hex = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+            for item in spec.split(',') {
+                let Some((what, len)) = item.split_once(':') else { continue };
+                let deref = what.ends_with('*');
+                let what = what.trim_end_matches('*');
+                let (reg_name, off) = what.split_once('+').unwrap_or((what, "0"));
+                let (Some(index), Some(off), Some(len)) = (hex(reg_name), hex(off), hex(len)) else {
+                    continue;
+                };
+                let mut addr = self.cpu.reg_get(mode, (index & 15) as u8).wrapping_add(off);
+                if deref {
+                    addr = self.read_guest_u32(addr).unwrap_or(0);
+                }
+                let words = self
+                    .read_guest_words(addr, (len as usize + 3) / 4)
+                    .iter()
+                    .map(|w| format!("{:08x}", w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                details.push_str(&format!(" [{}@{:#010x}: {}]", item, addr, words));
+            }
+        }
+
         if self.metadata.title == "55555" && fliwheel_var_os("EAPP_PC_TRACE_DETAIL").is_some() {
             let global = 0x180c_bd80;
             let nav = 0x180c_954c;
@@ -12892,8 +14046,21 @@ impl Eapp {
         info!(target: "EAPP", "request object @ {:#010x}:{}", req, rendered);
     }
 
-    #[inline(always)]
-    fn handle_guest_svc_dispatch(&mut self, pc: u32) {
+    /// Whether any of the per-PC hooks in `step` can act on this run.
+    #[inline]
+    fn step_hooks_live(&self) -> bool {
+        self.step_hooks_env
+            || self.title_hooks.0
+            || self.title_hooks.1
+            || self.pc_hooks.0
+            || self.pc_hooks.1
+            || self.live_gl.is_some()
+            || !self.guest_pc_trace_pcs.is_empty()
+            || self.control.as_ref().is_some_and(|c| !c.traces.is_empty())
+    }
+
+    /// The guest ran `SWI 0x123456` at `pc` (the CPU has already moved past it).
+    fn handle_guest_svc(&mut self, pc: u32) {
         let call_num = self.cpu.reg_get(self.cpu.mode(), 0);
         let arg_ptr = self.cpu.reg_get(self.cpu.mode(), 1);
         match call_num {
@@ -12914,7 +14081,9 @@ impl Eapp {
     }
 
     fn maybe_patch_guest_state(&mut self, pc: u32) {
-        if !self.is_tetris || !(0x18013d4c..=0x18014020).contains(&pc) {
+        // Only the legacy live-GL path needs the placeholder resources; the
+        // retail I/O path loads the real ones before they are read.
+        if !self.is_tetris || !(0x18013d4c..=0x18014020).contains(&pc) || self.retail_async_enabled() {
             return;
         }
 
@@ -12992,8 +14161,8 @@ impl Eapp {
                 }
             }
         }
-        for save_dir in [SAVE_DIR, LEGACY_SAVE_DIR] {
-            let saved = self.metadata.bundle_dir.join(save_dir).join(normalized);
+        for root in [self.save_root(), self.metadata.bundle_dir.join(LEGACY_SAVE_DIR)] {
+            let saved = root.join(normalized);
             if fs::metadata(&saved).map_or(false, |meta| meta.len() > 0) {
                 return Some(saved);
             }
@@ -13035,6 +14204,17 @@ impl Eapp {
             .or_else(|| self.save_store.host_path(path))
     }
 
+    /// Where the title's saves live: the save store's root (on Android
+    /// `Games/GameData_RW/<GUID>`, see `set_save_root`; otherwise
+    /// `<bundle>/.fliwheel-saves`), or `$FLIWHEEL_SAVE_ROOT/<title id>` so a
+    /// test run can start from a clean slate without touching the library.
+    pub(super) fn save_root(&self) -> PathBuf {
+        match fliwheel_var_os("SAVE_ROOT") {
+            Some(root) => PathBuf::from(root).join(&self.metadata.title),
+            None => self.save_store.root().to_path_buf(),
+        }
+    }
+
     /// Contents of a file from `resolve_open_path`.
     fn read_open_file(&self, host_path: &Path) -> std::io::Result<Vec<u8>> {
         if self.save_store.owns(host_path) {
@@ -13064,19 +14244,23 @@ impl Eapp {
         String::from_utf8(bytes).ok()
     }
 
+    /// Remember `pc` in a fixed ring (runs once per instruction).
+    #[inline]
     fn record_pc(&mut self, pc: u32) {
-        if self.recent_pcs.back().copied() == Some(pc) {
+        let (ring, next) = &mut self.recent_pcs;
+        let last = (*next + RECENT_PC_LIMIT - 1) % RECENT_PC_LIMIT;
+        if ring[last] == pc {
             return;
         }
-        if self.recent_pcs.len() == RECENT_PC_LIMIT {
-            self.recent_pcs.pop_front();
-        }
-        self.recent_pcs.push_back(pc);
+        ring[*next] = pc;
+        *next = (*next + 1) % RECENT_PC_LIMIT;
     }
 
     fn format_recent_pcs(&self) -> String {
-        self.recent_pcs
-            .iter()
+        let (ring, next) = &self.recent_pcs;
+        (0..RECENT_PC_LIMIT)
+            .map(|i| ring[(next + i) % RECENT_PC_LIMIT])
+            .filter(|&pc| pc != 0)
             .map(|pc| format!("{:#010x}", pc))
             .collect::<Vec<_>>()
             .join(" -> ")
@@ -13090,9 +14274,13 @@ fn texgen_verbose_enabled() -> bool {
 }
 
 fn string_trace_enabled() -> bool {
-    std::env::var_os("EAPP_STRING_TRACE")
-        .map(|v| v.to_string_lossy() == "1")
-        .unwrap_or(false)
+    // Asked once per guest instruction: read the environment once.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        env_os("EAPP_STRING_TRACE")
+            .map(|v| v.to_string_lossy() == "1")
+            .unwrap_or(false)
+    })
 }
 
 fn array_summary(def: Option<&live_gl::LiveArrayDef>) -> String {
@@ -13134,7 +14322,15 @@ impl EappBus {
             .is_none_or(|(start, end)| (start..=end).contains(&self.watch_frame))
     }
 
+    #[inline(always)]
     fn record_watch_hit(&mut self, width: u8, addr: u32, val: u32) {
+        if self.watch.is_some() {
+            self.record_watch_hit_slow(width, addr, val);
+        }
+    }
+
+    #[inline(never)]
+    fn record_watch_hit_slow(&mut self, width: u8, addr: u32, val: u32) {
         let Some((start, end)) = self.watch else {
             return;
         };
@@ -13200,10 +14396,16 @@ impl EappBus {
         );
     }
 
+    /// Runs on every guest read: keep the no-watch case inline.
+    #[inline(always)]
     fn trace_watch_read(&mut self, width: u8, offset: u32, value: u32) {
-        if self.watch_read_remaining == 0 {
-            return;
+        if self.watch_read_remaining != 0 {
+            self.trace_watch_read_slow(width, offset, value);
         }
+    }
+
+    #[inline(never)]
+    fn trace_watch_read_slow(&mut self, width: u8, offset: u32, value: u32) {
         if !self.watch_frame_enabled() {
             return;
         }
@@ -13427,7 +14629,13 @@ impl TakeControls for Eapp {
 
 impl EappImage {
     pub fn load(metadata: EappMetadata) -> Result<EappImage, EappBuildError> {
-        let image = fs::read(&metadata.executable_path)?;
+        let mut image = fs::read(&metadata.executable_path)?;
+        if !fairplay::is_plaintext(&image) {
+            // A purchased title: decrypt it in memory with the user's own keys.
+            image = fairplay::decrypt_executable(&metadata.executable_path, &image)
+                .map_err(EappBuildError::InvalidImage)?;
+            info!(target: "EAPP", "decrypted FairPlay executable {}", metadata.executable_path.display());
+        }
         let header = parse_eapp_header(&image)?;
         let imports = parse_import_modules(&image, header.imports_addr)?;
         Ok(EappImage {
@@ -13530,8 +14738,10 @@ impl Memory for EappBus {
                 self.trace_watch_read(4, offset, value);
                 Ok(value)
             }
-            o if self.zero_null_page_reads && o < NULL_PAGE_SIZE => Ok(0),
-            _ if self.zero_unmapped_reads => Ok(0),
+            // The low 64 KiB is mapped on the iPod: a read through a null
+            // object pointer returns data there rather than faulting (iQuiz
+            // highlights menu slots before filling them, 0x18021290).
+            _ if self.zero_unmapped_reads || offset < 0x1_0000 => Ok(0),
             _ => Err(MemException::Unexpected),
         }
     }
@@ -13644,8 +14854,10 @@ impl Memory for EappBus {
                 self.trace_watch_read(1, offset, value as u32);
                 Ok(value)
             }
-            o if self.zero_null_page_reads && o < NULL_PAGE_SIZE => Ok(0),
-            _ if self.zero_unmapped_reads => Ok(0),
+            // The low 64 KiB is mapped on the iPod: a read through a null
+            // object pointer returns data there rather than faulting (iQuiz
+            // highlights menu slots before filling them, 0x18021290).
+            _ if self.zero_unmapped_reads || offset < 0x1_0000 => Ok(0),
             _ => Err(MemException::Unexpected),
         }
     }
@@ -13691,8 +14903,10 @@ impl Memory for EappBus {
                 self.trace_watch_read(2, offset, value as u32);
                 Ok(value)
             }
-            o if self.zero_null_page_reads && o < NULL_PAGE_SIZE => Ok(0),
-            _ if self.zero_unmapped_reads => Ok(0),
+            // The low 64 KiB is mapped on the iPod: a read through a null
+            // object pointer returns data there rather than faulting (iQuiz
+            // highlights menu slots before filling them, 0x18021290).
+            _ if self.zero_unmapped_reads || offset < 0x1_0000 => Ok(0),
             _ => Err(MemException::Unexpected),
         }
     }
@@ -14011,90 +15225,133 @@ fn manifest_guid(bundle_dir: &Path) -> Option<String> {
     (!guid.is_empty()).then(|| guid.to_ascii_uppercase())
 }
 
-/// The title id every per-title check compares against: the manifest GUID.
-/// Bundles without a manifest fall back to keywords in the folder's own
-/// name. Never the full path or the executable name: a parent folder such as
-/// "Carpool" must not turn a game into The Sims Pool.
-fn canonicalize_game_title(bundle_name: &str, bundle_dir: &Path) -> String {
+/// The id every title-specific rule is keyed on.
+///
+/// The scene-decrypted corpus renamed each bundle to a made-up id (`88888` for Mini Golf), and
+/// fliwheel's per-title knowledge is keyed on those. A purchased copy carries Apple's GUID instead
+/// (`88908`), so an executable that is byte-for-byte the same build as a scene title is mapped to
+/// that title's id. Rules hold build-specific addresses, so a different build of the same game is
+/// deliberately *not* mapped: it gets `fp-<executable stem>` and the generic retail paths.
+fn canonical_title(bundle_dir: &Path, executable_path: &Path) -> String {
+    const SCENE_BUILDS: &[(&str, &str)] = &[
+        ("twa_1_1_2864394", "11002"),
+        ("testprep_1_1_2966736", "11050"),
+        ("testprep_1_1_2966737", "11052"),
+        ("vortex_1_1_2563290", "12345"),
+        ("mspacman_1_1_2805293", "14004"),
+        ("simsbowling_1_1_3002478", "1500C"),
+        ("simspool_1_1_3023310", "1500E"),
+        ("lost_1_1_2917525", "1B200"),
+        ("molly_1_1_3028618", "1C300"),
+        ("holdem_1_1_2563291", "33333"),
+        ("zuma_1_1_2563298", "44444"),
+        ("sudoku_1_1_2703081", "50513"),
+        ("solitaire_1_1_2703086", "50514"),
+        ("bejeweled_1_1_2563296", "55555"),
+        ("tetris_1_1_2563292", "66666"),
+        ("mahjong_1_1_2563294", "77777"),
+        ("minigolf_1_1_2563296", "88888"),
+        ("cubis2_1_1_2563292", "99999"),
+        ("pacman_1_1_2563976", "AAAAA"),
+    ];
+    let dir_name = bundle_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if SCENE_BUILDS.iter().any(|(_, id)| *id == dir_name) || dir_name == "11051" {
+        return dir_name;
+    }
+    let stem = executable_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some((_, id)) = SCENE_BUILDS.iter().find(|(build, _)| *build == stem) {
+        return id.to_string();
+    }
+    // A bundle whose manifest carries a scene id keeps it, whatever its
+    // folder is called ("Vortex", "iQuiz" on the Y2) and whatever build it
+    // holds: the Y2's iQuiz is TWA_1_1_2902110, tested with the 11002 rules.
     if let Some(guid) = manifest_guid(bundle_dir) {
-        return guid;
+        if SCENE_BUILDS.iter().any(|(_, id)| *id == guid) || guid == "11051" {
+            return guid;
+        }
     }
-    let lower_name = bundle_name.to_ascii_lowercase();
-    let matches_game = |keywords: &[&str]| keywords.iter().any(|k| lower_name.contains(k));
+    if !stem.is_empty() {
+        return format!("fp-{}", stem);
+    }
+    dir_name
+}
 
-    if matches_game(&[
-        "mspacman",
-        "ms. pac-man",
-        "ms.-pac-man",
-        "ms_pacman",
-        "ms pac-man",
-        "ms pacman",
-        "14004",
-    ]) {
-        return "14004".to_string();
-    }
-    if matches_game(&["pacman", "pac-man", "aaaaa"]) {
-        return "AAAAA".to_string();
-    }
-    if matches_game(&["tetris", "66666"]) {
-        return "66666".to_string();
-    }
-    if matches_game(&["vortex", "12345"]) {
-        return "12345".to_string();
-    }
-    if matches_game(&["holdem", "hold'em", "texas", "33333"]) {
-        return "33333".to_string();
-    }
-    if matches_game(&["zuma", "44444"]) {
-        return "44444".to_string();
-    }
-    if matches_game(&["bejeweled", "55555"]) {
-        return "55555".to_string();
-    }
-    if matches_game(&["mahjong", "77777"]) {
-        return "77777".to_string();
-    }
-    if matches_game(&["cubis", "99999", "peggle"]) {
-        return "99999".to_string();
-    }
-    if matches_game(&["lost", "1b200"]) {
-        return "1B200".to_string();
-    }
-    if matches_game(&["sudoku", "50513"]) {
-        return "50513".to_string();
-    }
-    if matches_game(&["solitaire", "50514"]) {
-        return "50514".to_string();
-    }
-    if matches_game(&["simsbowling", "sims bowling", "bowling", "1500c"]) {
-        return "1500C".to_string();
-    }
-    if matches_game(&["simspool", "sims pool", "pool", "1500e"]) {
-        return "1500E".to_string();
-    }
-    if matches_game(&["minigolf", "mini golf", "88888"]) {
-        return "88888".to_string();
-    }
-    if matches_game(&["iquiz", "11002"]) {
-        return "11002".to_string();
-    }
-    if matches_game(&["sat reading", "sat-reading", "tpreading", "11050"]) {
-        return "11050".to_string();
-    }
-    if matches_game(&["sat writing", "sat-writing", "tpwriting", "11051"]) {
-        return "11051".to_string();
-    }
-    if matches_game(&["sat math", "sat-math", "sat prep mathematics", "tpmath", "11052"]) {
-        return "11052".to_string();
-    }
-    if matches_game(&["musika", "1c300"]) {
-        return "1C300".to_string();
-    }
+/// The value element that follows `<key>name</key>` in one XML plist dict.
+fn plist_value_after<'a>(dict: &'a str, name: &str, tag: &str) -> Option<&'a str> {
+    let key = format!("<key>{}</key>", name);
+    let rest = &dict[dict.find(&key)? + key.len()..];
+    let open = format!("<{}>", tag);
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(open.as_str())?;
+    Some(rest[..rest.find(&format!("</{}>", tag))?].trim())
+}
 
-    bundle_name.to_string()
+/// The executable `Manifest.plist` lists for a games platform. Platform 1 is
+/// the 5G/5.5G iPod, the device this runner models; platform 2 and later are
+/// builds for the nano 3G, classic and nano 4G, which import other modules.
+/// Whether a bundle's manifest lists a build for `platform` (1 = 5G,
+/// 2 = nano 3G / classic) whose executable is present.
+pub fn bundle_has_platform(bundle_dir: &Path, platform: u32) -> bool {
+    manifest_platform_executable(bundle_dir, platform).is_some()
+}
+
+/// The executable a bundle's manifest lists for `platform`, if present.
+pub fn bundle_platform_executable(bundle_dir: &Path, platform: u32) -> Option<PathBuf> {
+    manifest_platform_executable(bundle_dir, platform)
+}
+
+/// Where a bundle keeps its saves when `FLIWHEEL_SAVE_ROOT` is unset.
+pub fn bundle_save_dir(bundle_dir: &Path) -> PathBuf {
+    bundle_dir.join(SAVE_DIR)
+}
+
+/// Whether the executable at `exe_path` can run: plaintext already, or
+/// decryptable with the keys in the user's key file.
+pub fn executable_unlocked(exe_path: &Path) -> bool {
+    let Ok(exe) = fs::read(exe_path) else { return false };
+    fairplay::is_plaintext(&exe) || fairplay::decrypt_executable(exe_path, &exe).is_ok()
+}
+
+/// Parse key-file text and keep only well-formed `account` and `content` lines.
+pub fn valid_key_lines(text: &str) -> Vec<String> {
+    fairplay::valid_key_lines(text)
+}
+
+fn manifest_platform_executable(bundle_dir: &Path, platform: u32) -> Option<PathBuf> {
+    let text = fs::read_to_string(bundle_dir.join("Manifest.plist")).ok()?;
+    let start = text.find("<key>Platforms</key>")?;
+    let list = &text[start..];
+    let list = &list[..list.find("</array>")?];
+    for dict in list.split("<dict>").skip(1) {
+        let id = plist_value_after(dict, "PlatformID", "integer").and_then(|v| v.parse().ok());
+        if id != Some(platform) {
+            continue;
+        }
+        let rel = plist_value_after(dict, "ExecutablePath", "string")?;
+        let path = bundle_dir.join(rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn find_game_executable(bundle_dir: &Path) -> Result<PathBuf, EappBuildError> {
+    // `FLIWHEEL_PLATFORM=2` runs the build the manifest lists for the nano
+    // 3G / classic instead of the 5G's (an experiment: those builds import
+    // other modules).
+    let platform = fliwheel_var("PLATFORM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+    if let Some(path) = manifest_platform_executable(bundle_dir, platform) {
+        return Ok(path);
+    }
     let exe_dir = bundle_dir.join("Executables");
     let mut bins = fs::read_dir(&exe_dir)
         .map_err(|_| EappBuildError::MissingExecutable(bundle_dir.display().to_string()))?
@@ -14242,29 +15499,30 @@ mod tests {
     }
 
     #[test]
-    fn title_comes_from_manifest_guid_whatever_the_folder_is_called() {
-        // LOST ships a lower-case GUID and lives in a folder named "Lost" on
-        // the Y2; a CRLF manifest must parse the same way.
-        let manifest = "<dict>\r\n\t<key>GUID</key>\r\n\t<string>1b200</string>\r\n\t<key>Name</key>\r\n\t<string>LOST</string>\r\n</dict>";
+    fn title_comes_from_the_build_then_a_scene_manifest_guid() {
+        let exe = |dir: &std::path::Path, name: &str| dir.join("Executables").join(name);
+        // A known scene build maps to its id whatever the folder is called.
+        let dir = scratch_bundle("Vortex", None);
+        assert_eq!(super::canonical_title(&dir, &exe(&dir, "vortex_1_1_2563290.bin")), "12345");
+
+        // LOST ships a lower-case GUID; a CRLF manifest must parse the same way.
+        let manifest = "<dict>\r\n\t<key>GUID</key>\r\n\t<string>1b200</string>\r\n</dict>";
         let dir = scratch_bundle("Lost", Some(manifest));
-        assert_eq!(super::canonicalize_game_title("Lost", &dir), "1B200");
+        assert_eq!(super::canonical_title(&dir, &exe(&dir, "Lost_9.bin")), "1B200");
 
-        // A manifest GUID wins over a folder name that looks like another game.
-        let manifest = "<key>GUID</key><string>66666</string>";
-        let dir = scratch_bundle("Sims Pool backup", Some(manifest));
-        assert_eq!(super::canonicalize_game_title("Sims Pool backup", &dir), "66666");
-    }
+        // Another build with a scene GUID keeps that id (the Y2's iQuiz).
+        let manifest = "<key>GUID</key><string>11002</string>";
+        let dir = scratch_bundle("iQuiz", Some(manifest));
+        assert_eq!(super::canonical_title(&dir, &exe(&dir, "TWA_1_1_2902110.bin")), "11002");
 
-    #[test]
-    fn title_fallback_reads_only_the_bundle_folder_name() {
-        // Without a manifest, keywords in a parent folder ("Carpool") must not
-        // select a title; only the bundle's own name counts.
-        let dir = scratch_bundle("Carpool/Tetris", None);
-        assert_eq!(super::canonicalize_game_title("Tetris", &dir), "66666");
-        let dir = scratch_bundle("Carpool/Unknown Game", None);
-        assert_eq!(super::canonicalize_game_title("Unknown Game", &dir), "Unknown Game");
-        let dir = scratch_bundle("Ms.-Pac-Man", None);
-        assert_eq!(super::canonicalize_game_title("Ms.-Pac-Man", &dir), "14004");
+        // A purchased GUID gets the generic retail paths, and a folder name
+        // that looks like another game ("Carpool") selects nothing.
+        let manifest = "<key>GUID</key><string>66686</string>";
+        let dir = scratch_bundle("Carpool/Tetris", Some(manifest));
+        assert_eq!(
+            super::canonical_title(&dir, &exe(&dir, "Tetris_1_1_3168325.bin")),
+            "fp-tetris_1_1_3168325"
+        );
     }
 
     #[test]
